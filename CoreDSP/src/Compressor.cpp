@@ -1,0 +1,233 @@
+#include "PulseDSP/Compressor.hpp"
+#include <algorithm>
+#include <cmath>
+
+namespace pulsedsp {
+
+namespace {
+constexpr float kEpsilon = 1e-9f;
+constexpr double kPi = 3.14159265358979323846;
+
+// 20*log10(x) == (20/ln10)*ln(x); std::log is cheaper than std::log10 on bionic/libm.
+inline float linToDb(float x) noexcept {
+    return 8.685889638f * std::log(std::max(x, kEpsilon));
+}
+
+// 10^(db/20) == exp(db * ln10/20); std::exp is cheaper than std::pow(10, x).
+inline float dbToLin(float db) noexcept {
+    return std::exp(db * 0.115129255f);
+}
+
+// Flush values that would decay into the denormal range or became non-finite.
+inline void flushDenormal(float& v) noexcept {
+    if (!std::isfinite(v) || std::fabs(v) < 1e-20f) {
+        v = 0.0f;
+    }
+}
+} // namespace
+
+Compressor::Compressor() noexcept {
+    params_ = paramsForPreset(preset_);
+    updateCoefficients();
+}
+
+Compressor::Params Compressor::paramsForPreset(CompressorPreset preset) noexcept {
+    switch (preset) {
+        case CompressorPreset::RoughRiderPunch:
+            return {-20.0f, 2.0f, 50.0f, 80.0f, 5.0f, 4.0f, 0.20f, 0.50f};
+        case CompressorPreset::WarmGlue:
+            return {-14.0f, 2.5f, 20.0f, 140.0f, 6.0f, 1.5f, 0.12f, 0.80f};
+        case CompressorPreset::VocalPress:
+            return {-18.0f, 3.5f, 8.0f, 100.0f, 5.0f, 2.5f, 0.08f, 0.90f};
+        case CompressorPreset::HeavySmash:
+            return {-22.0f, 7.0f, 3.0f, 60.0f, 4.0f, 4.5f, 0.28f, 0.90f};
+    }
+    return {-20.0f, 2.0f, 50.0f, 80.0f, 5.0f, 4.0f, 0.20f, 0.50f};
+}
+
+void Compressor::setSampleRate(double sampleRate) noexcept {
+    if (std::isfinite(sampleRate) && sampleRate > 8000.0 && std::fabs(sampleRate - sampleRate_) > 1.0) {
+        sampleRate_ = sampleRate;
+        updateCoefficients();
+    }
+}
+
+void Compressor::setPreset(CompressorPreset preset) noexcept {
+    preset_ = preset;
+    params_ = paramsForPreset(preset);
+    updateCoefficients();
+}
+
+void Compressor::setThresholdDb(float thresholdDb) noexcept {
+    const float safe = std::isfinite(thresholdDb) ? thresholdDb : -20.0f;
+    params_.thresholdDb = std::clamp(safe, -40.0f, 0.0f);
+}
+
+void Compressor::setRatio(float ratio) noexcept {
+    const float safe = std::isfinite(ratio) ? ratio : 2.0f;
+    params_.ratio = std::clamp(safe, 1.0f, 20.0f);
+}
+
+void Compressor::setAttackMs(float attackMs) noexcept {
+    const float safe = std::isfinite(attackMs) ? attackMs : 50.0f;
+    params_.attackMs = std::clamp(safe, 1.0f, 100.0f);
+    updateCoefficients();
+}
+
+void Compressor::setReleaseMs(float releaseMs) noexcept {
+    const float safe = std::isfinite(releaseMs) ? releaseMs : 80.0f;
+    params_.releaseMs = std::clamp(safe, 10.0f, 500.0f);
+    updateCoefficients();
+}
+
+void Compressor::setMakeupDb(float makeupDb) noexcept {
+    const float safe = std::isfinite(makeupDb) ? makeupDb : 0.0f;
+    params_.makeupDb = std::clamp(safe, -12.0f, 24.0f);
+}
+
+void Compressor::setSidechainHpfHz(float hz) noexcept {
+    const float safe = std::isfinite(hz) ? hz : 160.0f;
+    const float clamped = std::clamp(safe, 20.0f, 500.0f);
+    if (std::fabs(clamped - sidechainHpfHz_) > 0.1f) {
+        sidechainHpfHz_ = clamped;
+        updateCoefficients();
+    }
+}
+
+void Compressor::setMix(float mix) noexcept {
+    const float safe = std::isfinite(mix) ? mix : 0.5f;
+    params_.mix = std::clamp(safe, 0.0f, 1.0f);
+}
+
+void Compressor::updateAutoMakeup() noexcept {
+    const float reductionFactor = 1.0f - (1.0f / std::max(1.0f, params_.ratio));
+    params_.makeupDb = std::clamp((-params_.thresholdDb) * reductionFactor * 0.22f, 0.0f, 6.0f);
+}
+
+void Compressor::reset() noexcept {
+    envDb_ = -96.0f;
+    scZ1L_ = 0.0f;
+    scZ2L_ = 0.0f;
+    scZ1R_ = 0.0f;
+    scZ2R_ = 0.0f;
+    gainReductionDb_.store(0.0f, std::memory_order_relaxed);
+}
+
+void Compressor::updateCoefficients() noexcept {
+    const double sr = std::max(sampleRate_, 8000.0);
+    attackCoeff_ = static_cast<float>(std::exp(-1.0 / (0.001 * params_.attackMs * sr)));
+    releaseCoeff_ = static_cast<float>(std::exp(-1.0 / (0.001 * params_.releaseMs * sr)));
+
+    // 2nd-order Butterworth Sidechain High-Pass Filter
+    const double w0 = 2.0 * kPi * static_cast<double>(sidechainHpfHz_) / sr;
+    const double cosw0 = std::cos(w0);
+    const double sinw0 = std::sin(w0);
+    const double alpha = sinw0 / (2.0 * 0.7071067811865476);
+    const double a0 = 1.0 + alpha;
+    scB0_ = static_cast<float>(((1.0 + cosw0) * 0.5) / a0);
+    scB1_ = static_cast<float>((-(1.0 + cosw0)) / a0);
+    scB2_ = scB0_;
+    scA1_ = static_cast<float>((-2.0 * cosw0) / a0);
+    scA2_ = static_cast<float>((1.0 - alpha) / a0);
+}
+
+void Compressor::process(float* interleaved, size_t frames) noexcept {
+    if (frames == 0) {
+        return;
+    }
+
+    const float thresh = params_.thresholdDb;
+    const float ratio = params_.ratio;
+    const float knee = params_.kneeDb;
+    const float halfKnee = knee * 0.5f;
+    const float invRatioMinusOne = (1.0f / ratio) - 1.0f;
+    const float makeupLin = dbToLin(params_.makeupDb);
+    const float warmth = params_.warmth;
+    const float mix = params_.mix;
+
+    // Loop-invariant saturation constants (previously std::tanh(drive) was evaluated per sample).
+    const bool useWarmth = warmth > 0.001f;
+    const float drive = 1.0f + warmth * 0.9f;
+    const float invNorm = useWarmth ? 1.0f / std::tanh(drive) : 1.0f;
+    const float dryWarm = 1.0f - warmth;
+    const float invTwoKnee = knee > 0.0f ? 1.0f / (2.0f * knee) : 0.0f;
+
+    // Power: at mix == 0 the output equals the input, so skip gain (exp), makeup, tanh and the
+    // output writes. The sidechain filter + level detector still run so envDb_ / filter state
+    // track the signal exactly as with mix > 0 (no state loss on a 0 -> >0 mix switch).
+    const bool wetActive = mix > 0.0f;
+    float minGrDb = 0.0f;
+
+    for (size_t i = 0; i < frames; ++i) {
+        const float rawL = interleaved[i * 2];
+        const float rawR = interleaved[i * 2 + 1];
+        const float l = std::isfinite(rawL) ? rawL : 0.0f;
+        const float r = std::isfinite(rawR) ? rawR : 0.0f;
+
+        // Sidechain HPF (~110 Hz) so sub-bass does not pump the full mix.
+        const float scL = scB0_ * l + scZ1L_;
+        scZ1L_ = scB1_ * l - scA1_ * scL + scZ2L_;
+        scZ2L_ = scB2_ * l - scA2_ * scL;
+
+        const float scR = scB0_ * r + scZ1R_;
+        scZ1R_ = scB1_ * r - scA1_ * scR + scZ2R_;
+        scZ2R_ = scB2_ * r - scA2_ * scR;
+
+        // Stereo-linked peak/RMS blend detector on sidechain-filtered signal.
+        const float peak = std::max(std::fabs(scL), std::fabs(scR));
+        const float rms = std::sqrt(0.5f * (scL * scL + scR * scR) + kEpsilon);
+        const float detectorLin = 0.65f * peak + 0.35f * rms;
+        const float detectorDb = std::max(-96.0f, linToDb(detectorLin));
+
+        // Smooth attack / release in dB domain.
+        if (detectorDb > envDb_) {
+            envDb_ = attackCoeff_ * envDb_ + (1.0f - attackCoeff_) * detectorDb;
+        } else {
+            envDb_ = releaseCoeff_ * envDb_ + (1.0f - releaseCoeff_) * detectorDb;
+        }
+
+        if (!wetActive) {
+            continue;
+        }
+
+        // Soft-knee gain computer.
+        const float overDb = envDb_ - thresh;
+        float gainReductionDb = 0.0f;
+        if (overDb <= -halfKnee) {
+            gainReductionDb = 0.0f;
+        } else if (overDb >= halfKnee) {
+            gainReductionDb = overDb * invRatioMinusOne;
+        } else {
+            const float x = overDb + halfKnee;
+            gainReductionDb = invRatioMinusOne * (x * x) * invTwoKnee;
+        }
+
+        if (gainReductionDb < minGrDb) {
+            minGrDb = gainReductionDb;
+        }
+
+        // Skip exp() when no reduction is applied (most of the time below threshold).
+        const float gain = (gainReductionDb == 0.0f ? 1.0f : dbToLin(gainReductionDb)) * makeupLin;
+        float wetL = l * gain;
+        float wetR = r * gain;
+
+        // Subtle analog-style soft saturation for RoughRider-like warmth.
+        if (useWarmth) {
+            wetL = dryWarm * wetL + warmth * (std::tanh(wetL * drive) * invNorm);
+            wetR = dryWarm * wetR + warmth * (std::tanh(wetR * drive) * invNorm);
+        }
+
+        interleaved[i * 2] = std::isfinite(wetL) ? (l + mix * (wetL - l)) : l;
+        interleaved[i * 2 + 1] = std::isfinite(wetR) ? (r + mix * (wetR - r)) : r;
+    }
+
+    gainReductionDb_.store(wetActive ? minGrDb : 0.0f, std::memory_order_relaxed);
+
+    if (!std::isfinite(envDb_)) {
+        envDb_ = -96.0f;
+    }
+    flushDenormal(scZ1L_); flushDenormal(scZ2L_);
+    flushDenormal(scZ1R_); flushDenormal(scZ2R_);
+}
+
+} // namespace pulsedsp

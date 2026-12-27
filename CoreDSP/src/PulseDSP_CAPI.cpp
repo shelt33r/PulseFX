@@ -1,0 +1,198 @@
+#include "PulseDSP/PulseDSP_CAPI.h"
+#include "PulseDSP/DSPPipeline.hpp"
+#include "PulseDSP/LoudnessMeter.hpp"
+
+struct PulseDSPContext {
+    pulsedsp::DSPPipeline pipeline;
+};
+
+extern "C" {
+
+PulseDSPHandle pulse_dsp_create(double sample_rate) {
+    auto* ctx = new PulseDSPContext();
+    ctx->pipeline.setSampleRate(sample_rate);
+    return ctx;
+}
+
+void pulse_dsp_destroy(PulseDSPHandle handle) {
+    delete handle;
+}
+
+void pulse_dsp_set_sample_rate(PulseDSPHandle handle, double sample_rate) {
+    if (handle) {
+        handle->pipeline.setSampleRate(sample_rate);
+    }
+}
+
+void pulse_dsp_reset(PulseDSPHandle handle) {
+    if (handle) {
+        handle->pipeline.resetDSPState();
+    }
+}
+
+size_t pulse_dsp_ring_available_read(PulseDSPHandle handle) {
+    return handle ? handle->pipeline.ringBuffer().availableRead() : 0;
+}
+
+size_t pulse_dsp_ring_available_write(PulseDSPHandle handle) {
+    return handle ? handle->pipeline.ringBuffer().availableWrite() : 0;
+}
+
+size_t pulse_dsp_ring_write(PulseDSPHandle handle, const float* interleaved_stereo, size_t frames) {
+    return handle ? handle->pipeline.ringBuffer().write(interleaved_stereo, frames) : 0;
+}
+
+void pulse_dsp_ring_clear(PulseDSPHandle handle) {
+    if (handle) {
+        handle->pipeline.ringBuffer().clear();
+    }
+}
+
+void pulse_dsp_set_global_bypass(PulseDSPHandle handle, int32_t bypass) {
+    if (handle) {
+        handle->pipeline.setGlobalBypass(bypass != 0);
+    }
+}
+
+void pulse_dsp_request_fade(PulseDSPHandle handle) {
+    if (handle) {
+        handle->pipeline.requestAntiClickFade();
+    }
+}
+
+void pulse_dsp_set_replay_gain_db(PulseDSPHandle handle, float gain_db) {
+    if (handle) {
+        handle->pipeline.setReplayGainDb(gain_db);
+    }
+}
+
+void pulse_dsp_set_compressor_bypass(PulseDSPHandle handle, int32_t bypass) {
+    if (handle) {
+        handle->pipeline.setCompressorBypass(bypass != 0);
+    }
+}
+
+void pulse_dsp_set_compressor_preset(PulseDSPHandle handle, int32_t preset) {
+    if (handle) {
+        handle->pipeline.setCompressorPreset(static_cast<pulsedsp::CompressorPreset>(preset));
+    }
+}
+
+void pulse_dsp_set_compressor_params(PulseDSPHandle handle,
+                                     float threshold_db,
+                                     float ratio,
+                                     float attack_ms,
+                                     float release_ms,
+                                     float mix) {
+    if (handle) {
+        handle->pipeline.setCompressorParams(threshold_db, ratio, attack_ms, release_ms, mix);
+    }
+}
+
+void pulse_dsp_set_compressor_output_db(PulseDSPHandle handle, float gain_db) {
+    if (handle) {
+        handle->pipeline.setCompressorOutputGainDb(gain_db);
+    }
+}
+
+void pulse_dsp_set_compressor_makeup_db(PulseDSPHandle handle, float makeup_db) {
+    if (handle) {
+        handle->pipeline.setCompressorMakeupDb(makeup_db);
+    }
+}
+
+void pulse_dsp_set_compressor_sidechain_hpf_hz(PulseDSPHandle handle, float hz) {
+    if (handle) {
+        handle->pipeline.setCompressorSidechainHpfHz(hz);
+    }
+}
+
+float pulse_dsp_get_compressor_gr_db(PulseDSPHandle handle) {
+    return handle ? handle->pipeline.getCompressorGainReductionDb() : 0.0f;
+}
+
+void pulse_dsp_set_post_eq_output_db(PulseDSPHandle handle, float gain_db) {
+    if (handle) {
+        handle->pipeline.setPostEqOutputGainDb(gain_db);
+    }
+}
+
+void pulse_dsp_set_eq_bypass(PulseDSPHandle handle, int32_t bypass) {
+    if (handle) {
+        handle->pipeline.setEQBypass(bypass != 0);
+    }
+}
+
+void pulse_dsp_set_eq_band(PulseDSPHandle handle, size_t band_index, float gain_db) {
+    if (handle) {
+        handle->pipeline.setEQBandGain(band_index, gain_db);
+    }
+}
+
+void pulse_dsp_set_limiter_enabled(PulseDSPHandle handle, int32_t enabled) {
+    if (handle) {
+        handle->pipeline.setLimiterEnabled(enabled != 0);
+    }
+}
+
+void pulse_dsp_set_stereo_width(PulseDSPHandle handle, float width) {
+    if (handle) {
+        handle->pipeline.setStereoWidth(width);
+    }
+}
+
+int32_t pulse_dsp_is_zero_cpu_bypass(PulseDSPHandle handle) {
+    return (handle && handle->pipeline.isZeroCpuBypass()) ? 1 : 0;
+}
+
+void pulse_dsp_process_inplace(PulseDSPHandle handle, float* interleaved, size_t frames) {
+    if (handle) {
+        handle->pipeline.processBlock(interleaved, frames);
+    }
+}
+
+size_t pulse_dsp_process_full(PulseDSPHandle handle, float* interleaved_out, size_t frames) {
+    if (!handle) {
+        return 0;
+    }
+    return handle->pipeline.processFull(interleaved_out, frames);
+}
+
+struct PulseLoudnessMeterContext {
+    pulsedsp::LoudnessMeter meter;
+    explicit PulseLoudnessMeterContext(double sr) : meter(sr) {}
+};
+
+PulseLoudnessMeterHandle pulse_loudness_create(double sample_rate) {
+    return new PulseLoudnessMeterContext(sample_rate);
+}
+
+void pulse_loudness_destroy(PulseLoudnessMeterHandle handle) {
+    delete handle;
+}
+
+void pulse_loudness_reset(PulseLoudnessMeterHandle handle) {
+    if (handle) {
+        handle->meter.reset();
+    }
+}
+
+void pulse_loudness_process(PulseLoudnessMeterHandle handle, const float* interleaved_stereo, size_t frames) {
+    if (handle) {
+        handle->meter.process(interleaved_stereo, frames);
+    }
+}
+
+float pulse_loudness_get_integrated_lufs(PulseLoudnessMeterHandle handle) {
+    return handle ? handle->meter.integratedLufs() : pulsedsp::LoudnessMeter::kMinValidLufs;
+}
+
+float pulse_loudness_get_sample_peak(PulseLoudnessMeterHandle handle) {
+    return handle ? handle->meter.samplePeak() : 0.0f;
+}
+
+float pulse_loudness_compute_gain_db(float lufs, float sample_peak, float target_lufs, float preamp_db) {
+    return pulsedsp::LoudnessMeter::computeGainDb(lufs, sample_peak, target_lufs, preamp_db);
+}
+
+} // extern "C"

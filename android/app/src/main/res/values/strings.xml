@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">PulseFX</string>
+    <string name="notification_listener_label">PulseFX Media Artwork</string>
+</resources>

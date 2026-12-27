@@ -1,0 +1,169 @@
+#pragma once
+
+#include "PulseDSP/BiquadEQ.hpp"
+#include "PulseDSP/Compressor.hpp"
+#include "PulseDSP/PeakLimiter.hpp"
+#include "PulseDSP/RingBuffer.hpp"
+#include <array>
+#include <atomic>
+#include <cstddef>
+
+namespace pulsedsp {
+
+/// Unified lock-free real-time DSP pipeline for system-wide Float32 stereo PCM:
+/// RingBuffer (or in-place) -> Preamp -> [Compressor Slot]
+///   -> Compressor Output Gain -> BiquadEQ -> Post-EQ Output Gain
+///   -> Mid/Side Stereo Width -> PeakLimiter (-0.5 dB).
+///
+/// Features:
+/// - Zero heap allocations, zero locks in real-time audio path.
+/// - NaN/Inf/denormal sanitization.
+/// - Click-free A/B global bypass crossfade (~5 ms) using a fixed stack/member buffer.
+/// - Zero-CPU Bypass when bypassed or when all stages are flat/unity and settled.
+class DSPPipeline {
+public:
+    static constexpr size_t kMaxScratchFrames = 1024;
+
+    DSPPipeline() noexcept;
+
+    RingBuffer& ringBuffer() noexcept { return ring_; }
+    const RingBuffer& ringBuffer() const noexcept { return ring_; }
+
+    void setSampleRate(double sampleRate) noexcept;
+    double sampleRate() const noexcept { return sampleRate_.load(std::memory_order_relaxed); }
+
+    /// Reset compressor, EQ, limiter, and fade state (call only when audio thread is quiescent).
+    void resetDSPState() noexcept;
+
+    /// Thread-safe: schedule a DSP state reset on the next real-time audio callback.
+    void requestReset() noexcept;
+
+    /// Thread-safe: schedule a 64-sample click-free fade-in on the next audio callback.
+    void requestAntiClickFade() noexcept;
+
+    // --- Thread-safe parameter setters (called from UI/control thread) ---
+
+    void setGlobalBypass(bool bypass) noexcept;
+    bool globalBypass() const noexcept { return globalBypass_.load(std::memory_order_relaxed); }
+
+    /// Pre-compressor preamp adjustment in dB (e.g. AutoEq preamp or input trim).
+    void setReplayGainDb(float gainDb) noexcept;
+    float replayGainDb() const noexcept { return replayGainDb_.load(std::memory_order_relaxed); }
+
+    void setCompressorBypass(bool bypass) noexcept;
+    bool compressorBypass() const noexcept { return compressorBypass_.load(std::memory_order_relaxed); }
+
+    void setCompressorPreset(CompressorPreset preset) noexcept;
+    CompressorPreset compressorPreset() const noexcept {
+        return static_cast<CompressorPreset>(compressorPreset_.load(std::memory_order_relaxed));
+    }
+
+    void setCompressorParams(float thresholdDb, float ratio, float attackMs, float releaseMs, float mix) noexcept;
+    void setCompressorMakeupDb(float makeupDb) noexcept;
+    void setCompressorSidechainHpfHz(float hz) noexcept;
+    /// Peak gain reduction of built-in compressor from the last audio block in dB (<= 0.0f).
+    float getCompressorGainReductionDb() const noexcept {
+        return (globalBypass_.load(std::memory_order_relaxed) || compressorBypass_.load(std::memory_order_relaxed))
+            ? 0.0f
+            : compressor_.getGainReductionDb();
+    }
+
+    void setCompressorOutputGainDb(float gainDb) noexcept;
+    float compressorOutputGainDb() const noexcept { return compressorOutputGainDb_.load(std::memory_order_relaxed); }
+
+    void setPostEqOutputGainDb(float gainDb) noexcept;
+    float postEqOutputGainDb() const noexcept { return postEqOutputGainDb_.load(std::memory_order_relaxed); }
+
+    void setEQBypass(bool bypass) noexcept;
+    bool eqBypass() const noexcept { return eqBypass_.load(std::memory_order_relaxed); }
+
+    void setEQBandGain(size_t bandIndex, float gainDb) noexcept;
+    float eqBandGain(size_t bandIndex) const noexcept;
+
+    void setLimiterEnabled(bool enabled) noexcept;
+    bool limiterEnabled() const noexcept { return limiterEnabled_.load(std::memory_order_relaxed); }
+
+    /// Mid/Side stereo width coefficient: 0.0 = mono, 1.0 = unchanged (zero-CPU bypass), >1.0 = wider (clamped 0.0..2.0).
+    void setStereoWidth(float width) noexcept;
+    float stereoWidth() const noexcept { return stereoWidth_.load(std::memory_order_relaxed); }
+
+    /// Returns true when global bypass is enabled OR all DSP stages are effectively bypassed / unity.
+    bool isZeroCpuBypass() const noexcept;
+
+    // --- Real-time audio thread staged processing ---
+
+    /// Stage 1: Pull directly from RingBuffer into interleavedOut with click-free fade-in and preamp.
+    /// Zero-fills any unread tail on underrun.
+    size_t renderPreCompressor(float* interleavedOut, size_t frames) noexcept;
+
+    /// Stage 2: Run built-in C++ compressor if not bypassed.
+    void processBuiltInCompressor(float* interleaved, size_t frames) noexcept;
+
+    /// Stage 3: Apply compressor Output Level (-18..+12 dB), BiquadEQ, Post-EQ gain, Stereo Width, and PeakLimiter (-0.5 dB).
+    void processPostCompressor(float* interleaved, size_t frames) noexcept;
+
+    /// In-place processing of interleaved Float32 stereo frames (zero-alloc, click-free A/B bypass, Zero-CPU bypass).
+    void processBlock(float* interleaved, size_t frames) noexcept;
+
+    /// Pull from RingBuffer and run the complete pipeline (returns frames read from ring buffer).
+    size_t processFull(float* interleavedOut, size_t frames) noexcept;
+
+private:
+    void consumePendingFlagsRT() noexcept;
+    void syncEQParamsRT() noexcept;
+    void applyPreampAndFadeRT(float* interleaved, size_t frames) noexcept;
+    void sanitizeInputRT(float* interleaved, size_t frames) noexcept;
+    void processBlockChunkRT(float* interleaved, size_t frames) noexcept;
+    bool isSettledZeroCpuBypass() const noexcept;
+    float bypassSmoothStep() const noexcept;
+
+    RingBuffer ring_;
+    Compressor compressor_;
+    BiquadEQ eq_;
+    PeakLimiter limiter_;
+
+    std::atomic<double> sampleRate_{48000.0};
+    std::atomic<bool> globalBypass_{false};
+    std::atomic<bool> pendingReset_{false};
+    std::atomic<bool> pendingFade_{false};
+
+    std::atomic<float> replayGainDb_{0.0f};
+    std::atomic<float> replayGainLin_{1.0f};
+
+    std::atomic<bool> compressorBypass_{true};
+    std::atomic<int> compressorPreset_{static_cast<int>(CompressorPreset::RoughRiderPunch)};
+    std::atomic<bool> compUseCustom_{false};
+    std::atomic<bool> compCustomMakeup_{false};
+    std::atomic<bool> compParamsDirty_{false};
+    std::atomic<float> compThresholdDb_{-20.0f};
+    std::atomic<float> compRatio_{2.0f};
+    std::atomic<float> compAttackMs_{50.0f};
+    std::atomic<float> compReleaseMs_{80.0f};
+    std::atomic<float> compMakeupDb_{4.0f};
+    std::atomic<float> compSidechainHpfHz_{160.0f};
+    std::atomic<float> compMix_{0.50f};
+    std::atomic<float> compressorOutputGainDb_{0.0f};
+    std::atomic<float> compressorOutputGainLin_{1.0f};
+    std::atomic<float> postEqOutputGainDb_{0.0f};
+    std::atomic<float> postEqOutputGainLin_{1.0f};
+
+    std::atomic<bool> eqBypass_{false};
+    std::array<std::atomic<float>, BiquadEQ::kNumBands> eqBandGains_{};
+    std::atomic<bool> eqDirty_{false};
+
+    std::atomic<bool> limiterEnabled_{false};
+    std::atomic<float> stereoWidth_{1.0f};
+
+    // Real-time smoothed parameters, anti-click fade-in & bypass crossfade state.
+    float smoothedReplayGainLin_{1.0f};
+    float smoothedOutputGainLin_{1.0f};
+    float smoothedPostEqGainLin_{1.0f};
+    float smoothedStereoWidth_{1.0f};
+    float smoothedBypassWet_{1.0f};
+    size_t fadeInSamplesRemaining_{0};
+
+    // Pre-allocated dry scratch buffer for click-free A/B bypass crossfading (zero heap allocs).
+    std::array<float, kMaxScratchFrames * 2> dryScratch_{};
+};
+
+} // namespace pulsedsp
