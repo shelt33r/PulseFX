@@ -128,6 +128,18 @@ object DynamicsProcessingMapper {
     }
 
     /**
+     * Returns individual app audio sessions to mute during Full CoreDSP capture.
+     * NEVER returns 0 (Global Session 0) or PulseFX's own AudioTrack session ID.
+     */
+    fun selectMuteTargetSessions(openAppSessions: Set<Int>, ownSessionId: Int = 0): Set<Int> {
+        return openAppSessions
+            .filter { it > 0 && it != ownSessionId }
+            .sorted()
+            .take(MAX_TRACKED_SESSIONS)
+            .toSet()
+    }
+
+    /**
      * Returns true when PulseFX should automatically enter Zero-CPU Bypass
      * to avoid double processing while the PulseDSP player is active.
      */
@@ -135,10 +147,12 @@ object DynamicsProcessingMapper {
         autoBypassEnabled: Boolean,
         pulseDspSessionActive: Boolean,
         nowPlayingPackage: String?,
-        nowPlayingIsPlaying: Boolean
+        nowPlayingIsPlaying: Boolean,
+        pulseDspMediaPlaying: Boolean = false
     ): Boolean {
         if (!autoBypassEnabled) return false
         return pulseDspSessionActive ||
+            pulseDspMediaPlaying ||
             (nowPlayingIsPlaying && nowPlayingPackage == AudioSessionTracker.PULSEDSP_PACKAGE)
     }
 

@@ -29,6 +29,8 @@ data class CaptureBridgeState(
     val suspendedForCall: Boolean = false,
     val idleStandby: Boolean = false,
     val isAudioActive: Boolean = false,
+    val outputSuppressed: Boolean = false,
+    val ownAudioSessionId: Int = 0,
     val source: CaptureSourceType = CaptureSourceType.NONE,
     val sampleRate: Int = 48000,
     val bufferMs: Double = 0.0,
@@ -48,21 +50,34 @@ class SystemAudioCaptureBridge(
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val running = AtomicBoolean(false)
+    private val outputSuppressed = AtomicBoolean(true)
     private var captureThread: Thread? = null
+
+    @Volatile
+    var ownAudioSessionId: Int = 0
+        private set
 
     private var lastSampleRate: Int = 48000
     private var lastMediaProjection: MediaProjection? = null
+    private var lastExcludePulseDsp: Boolean = true
     private var suspendedForCall = false
 
     private val _state = MutableStateFlow(CaptureBridgeState())
     val state: StateFlow<CaptureBridgeState> = _state.asStateFlow()
 
+    fun setOutputSuppressed(suppressed: Boolean) {
+        outputSuppressed.set(suppressed)
+        _state.value = _state.value.copy(outputSuppressed = suppressed)
+    }
+
     @SuppressLint("MissingPermission")
     fun start(
         sampleRate: Int = 48000,
-        mediaProjection: MediaProjection? = null
+        mediaProjection: MediaProjection? = null,
+        excludePulseDsp: Boolean = true
     ): Boolean {
         lastSampleRate = sampleRate
+        lastExcludePulseDsp = excludePulseDsp
         if (mediaProjection != null) {
             lastMediaProjection = mediaProjection
         }
@@ -111,12 +126,20 @@ class SystemAudioCaptureBridge(
         var localRecord: AudioRecord? = null
         var localTrack: AudioTrack? = null
         try {
-            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(proj)
+            val captureConfigBuilder = AudioPlaybackCaptureConfiguration.Builder(proj)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .excludeUid(Process.myUid())
-                .build()
+            if (excludePulseDsp) {
+                val pulseDspUid = runCatching {
+                    appContext.packageManager.getApplicationInfo(AudioSessionTracker.PULSEDSP_PACKAGE, 0).uid
+                }.getOrNull()
+                if (pulseDspUid != null && pulseDspUid > 0 && pulseDspUid != Process.myUid()) {
+                    captureConfigBuilder.excludeUid(pulseDspUid)
+                }
+            }
+            val captureConfig = captureConfigBuilder.build()
 
             val inFormat = AudioFormat.Builder()
                 .setEncoding(encoding)
@@ -175,14 +198,18 @@ class SystemAudioCaptureBridge(
         nativeEngine.setSampleRate(sampleRate.toDouble())
         nativeEngine.resetDsp()
 
+        ownAudioSessionId = audioTrack.audioSessionId
         val actualBufferMs = (audioTrack.bufferSizeInFrames.toDouble() / sampleRate.toDouble()) * 1000.0
+        val initiallySuppressed = outputSuppressed.get()
         running.set(true)
         _state.value = CaptureBridgeState(
             running = true,
             source = CaptureSourceType.PLAYBACK_CAPTURE,
             sampleRate = sampleRate,
             bufferMs = actualBufferMs,
-            isAudioActive = true,
+            isAudioActive = !initiallySuppressed,
+            outputSuppressed = initiallySuppressed,
+            ownAudioSessionId = ownAudioSessionId,
             lastError = null
         )
 
@@ -191,13 +218,38 @@ class SystemAudioCaptureBridge(
             val pcm = FloatArray(FRAMES_PER_CHUNK * 2)
             var silentFramesAccum = 0L
             var inStandby = false
+            var trackPlaying = false
             val silenceStandbyThresholdFrames = sampleRate * 2L
 
             try {
-                audioTrack.play()
+                if (!outputSuppressed.get()) {
+                    audioTrack.play()
+                    trackPlaying = true
+                }
                 audioRecord.startRecording()
 
                 while (running.get()) {
+                    if (outputSuppressed.get()) {
+                        if (trackPlaying) {
+                            try {
+                                audioTrack.pause()
+                                audioTrack.flush()
+                            } catch (_: Throwable) {
+                            }
+                            nativeEngine.resetDsp()
+                            trackPlaying = false
+                        }
+                        if (_state.value.isAudioActive || !_state.value.outputSuppressed) {
+                            _state.value = _state.value.copy(isAudioActive = false, outputSuppressed = true)
+                        }
+                        try {
+                            Thread.sleep(STANDBY_SLEEP_MS)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+
                     val readFloats = audioRecord.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
                     if (readFloats > 0) {
                         val frames = readFloats / 2
@@ -213,8 +265,11 @@ class SystemAudioCaptureBridge(
                             silentFramesAccum += frames
                             if (!inStandby && silentFramesAccum >= silenceStandbyThresholdFrames) {
                                 inStandby = true
-                                audioTrack.pause()
-                                audioTrack.flush()
+                                if (trackPlaying) {
+                                    audioTrack.pause()
+                                    audioTrack.flush()
+                                    trackPlaying = false
+                                }
                                 nativeEngine.resetDsp()
                                 _state.value = _state.value.copy(idleStandby = true, isAudioActive = false)
                             }
@@ -230,9 +285,13 @@ class SystemAudioCaptureBridge(
                             silentFramesAccum = 0L
                             if (inStandby) {
                                 inStandby = false
+                                _state.value = _state.value.copy(idleStandby = false, isAudioActive = true)
+                            }
+                            if (!trackPlaying) {
                                 nativeEngine.triggerSafeRamp()
                                 audioTrack.play()
-                                _state.value = _state.value.copy(idleStandby = false, isAudioActive = true)
+                                trackPlaying = true
+                                _state.value = _state.value.copy(isAudioActive = true, outputSuppressed = false)
                             }
                         }
 
@@ -266,6 +325,7 @@ class SystemAudioCaptureBridge(
                     audioTrack.release()
                 } catch (_: Throwable) {
                 }
+                ownAudioSessionId = 0
                 nativeEngine.resetDsp()
             }
         }, "PulseFX-CoreDSP").apply { start() }
@@ -288,7 +348,7 @@ class SystemAudioCaptureBridge(
     fun resumeAfterCall(): Boolean {
         if (!suspendedForCall) return running.get()
         suspendedForCall = false
-        return start(lastSampleRate, lastMediaProjection)
+        return start(lastSampleRate, lastMediaProjection, lastExcludePulseDsp)
     }
 
     fun stop() {
@@ -307,6 +367,7 @@ class SystemAudioCaptureBridge(
             }
         }
         captureThread = null
+        ownAudioSessionId = 0
         nativeEngine.resetDsp()
     }
 

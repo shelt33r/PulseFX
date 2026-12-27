@@ -54,6 +54,7 @@ class PulseFxController(
 
     val nativeEngine = NativeFxEngine()
     val dynamicsEngine = DynamicsProcessingEngine()
+    private val sessionMuter = SessionMuter()
     val sessionTracker = AudioSessionTracker(appContext)
     val captureBridge = SystemAudioCaptureBridge(appContext, nativeEngine)
     val safetyMonitor = SystemSafetyMonitor(appContext)
@@ -96,6 +97,8 @@ class PulseFxController(
         sessionTracker.onSessionsChanged = { sessions ->
             if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
                 dynamicsEngine.syncSessions(sessions)
+            } else {
+                syncCoreDspMutingAndOutput()
             }
             refreshDiagnostics()
         }
@@ -112,9 +115,11 @@ class PulseFxController(
             safetyMonitor.isInCallOrComm.collect { inCall ->
                 if (!started || _processingMode.value != ProcessingMode.FULL_COREDSP) return@collect
                 if (inCall) {
+                    sessionMuter.stop()
                     captureBridge.suspendForCall()
                 } else {
                     captureBridge.resumeAfterCall()
+                    syncCoreDspMutingAndOutput()
                 }
                 refreshDiagnostics()
             }
@@ -130,6 +135,7 @@ class PulseFxController(
                     !status.capturePermissionsGranted &&
                     cap.source != CaptureSourceType.PLAYBACK_CAPTURE
                 ) {
+                    sessionMuter.stop()
                     captureBridge.stop()
                     dynamicsEngine.start(effectiveSettings(_dspSettings.value), sessionTracker.currentSessionIds())
                     _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
@@ -165,18 +171,21 @@ class PulseFxController(
             combine(
                 uiPreferences.autoBypassPulseDsp,
                 sessionTracker.isPulseDspSessionActive,
+                mediaObserver.isPulseDspPlaying,
                 mediaObserver.nowPlaying
-            ) { enabled, sessionActive, nowPlaying ->
+            ) { enabled, sessionActive, pulseDspMediaPlaying, nowPlaying ->
                 DynamicsProcessingMapper.shouldAutoBypassForPulseDsp(
                     autoBypassEnabled = enabled,
                     pulseDspSessionActive = sessionActive,
                     nowPlayingPackage = nowPlaying.packageName,
-                    nowPlayingIsPlaying = nowPlaying.isPlaying
+                    nowPlayingIsPlaying = nowPlaying.isPlaying,
+                    pulseDspMediaPlaying = pulseDspMediaPlaying
                 )
             }.collect { shouldBypass ->
                 if (_isAutoBypassedForPulseDsp.value != shouldBypass) {
                     _isAutoBypassedForPulseDsp.value = shouldBypass
                     applyEffectiveSettings(_dspSettings.value)
+                    syncCoreDspMutingAndOutput()
                     refreshDiagnostics()
                 }
             }
@@ -219,6 +228,7 @@ class PulseFxController(
         safetyMonitor.start()
         deviceDetector.start()
         sessionTracker.start()
+        mediaObserver.start()
         val eff = effectiveSettings(_dspSettings.value)
         nativeEngine.applySettings(eff)
         when (_processingMode.value) {
@@ -226,12 +236,15 @@ class PulseFxController(
                 dynamicsEngine.start(eff, sessionTracker.currentSessionIds())
             }
             ProcessingMode.FULL_COREDSP -> {
-                val ok = captureBridge.start()
+                val ok = captureBridge.start(excludePulseDsp = uiPreferences.autoBypassPulseDsp.value)
                 if (!ok) {
+                    sessionMuter.stop()
                     _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
                     uiPreferences.setProcessingMode(ProcessingMode.STANDARD_DYNAMICS)
                     dynamicsEngine.start(eff, sessionTracker.currentSessionIds())
                     showBanner(captureBridge.state.value.lastError ?: "Fallback to Standard Mode")
+                } else {
+                    syncCoreDspMutingAndOutput()
                 }
             }
         }
@@ -241,9 +254,11 @@ class PulseFxController(
     fun stopEngine() {
         started = false
         standardGrMeter.release()
+        sessionMuter.stop()
         captureBridge.stop()
         dynamicsEngine.stop()
         sessionTracker.stop()
+        mediaObserver.stop()
         safetyMonitor.stop()
         refreshDiagnostics()
     }
@@ -287,8 +302,12 @@ class PulseFxController(
             }
 
             dynamicsEngine.stop()
-            val ok = captureBridge.start(mediaProjection = mediaProjection)
+            val ok = captureBridge.start(
+                mediaProjection = mediaProjection,
+                excludePulseDsp = uiPreferences.autoBypassPulseDsp.value
+            )
             if (!ok) {
+                sessionMuter.stop()
                 val err = captureBridge.state.value.lastError ?: "Full CoreDSP unavailable"
                 showBanner(err)
                 dynamicsEngine.start(effectiveSettings(_dspSettings.value), sessionTracker.currentSessionIds())
@@ -297,10 +316,12 @@ class PulseFxController(
             } else {
                 _processingMode.value = ProcessingMode.FULL_COREDSP
                 uiPreferences.setProcessingMode(ProcessingMode.FULL_COREDSP)
+                syncCoreDspMutingAndOutput()
                 showBanner("Full CoreDSP Mode active")
             }
         } else {
             pendingFullCoreDsp = false
+            sessionMuter.stop()
             captureBridge.stop()
             dynamicsEngine.start(effectiveSettings(_dspSettings.value), sessionTracker.currentSessionIds())
             _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
@@ -344,6 +365,28 @@ class PulseFxController(
         nativeEngine.applySettings(eff)
         if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
             dynamicsEngine.applySettings(eff)
+        } else {
+            syncCoreDspMutingAndOutput()
+        }
+    }
+
+    private fun syncCoreDspMutingAndOutput() {
+        if (_processingMode.value != ProcessingMode.FULL_COREDSP || !captureBridge.state.value.running) {
+            sessionMuter.stop()
+            captureBridge.setOutputSuppressed(true)
+            return
+        }
+        val eff = effectiveSettings(_dspSettings.value)
+        val bypassed = eff.globalBypass || eff.isZeroCpuBypass || _isAutoBypassedForPulseDsp.value
+        if (bypassed) {
+            sessionMuter.stop()
+            captureBridge.setOutputSuppressed(true)
+        } else {
+            sessionMuter.syncSessions(
+                sessionTracker.currentSessionIds(),
+                ownSessionId = captureBridge.ownAudioSessionId
+            )
+            captureBridge.setOutputSuppressed(!sessionMuter.hasMutedSessions())
         }
     }
 
@@ -388,7 +431,7 @@ class PulseFxController(
                 isSuspendedForCall = cap.suspendedForCall,
                 isIdleStandby = cap.idleStandby,
                 globalSessionAttached = false,
-                attachedSessionCount = 0,
+                attachedSessionCount = sessionMuter.mutedSessionIds.value.size,
                 hardwareSampleRate = cap.sampleRate.toDouble(),
                 actualBufferMs = cap.bufferMs,
                 captureSource = cap.source,

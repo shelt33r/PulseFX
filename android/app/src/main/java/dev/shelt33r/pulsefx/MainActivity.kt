@@ -88,15 +88,11 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_START -> {
-                            if (app.fxController.isScreenInteractive.value) {
-                                app.mediaObserver.start()
-                            }
+                            app.mediaObserver.start()
                             app.privilegeManager.refreshState()
                             app.deviceDetector.refresh()
                         }
-                        Lifecycle.Event.ON_STOP -> {
-                            app.mediaObserver.stop()
-                        }
+                        Lifecycle.Event.ON_STOP -> Unit
                         else -> Unit
                     }
                 }

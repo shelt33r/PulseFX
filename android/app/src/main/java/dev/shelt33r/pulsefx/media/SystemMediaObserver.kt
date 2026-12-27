@@ -5,9 +5,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.provider.Settings
+import dev.shelt33r.pulsefx.audio.AudioSessionTracker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +26,8 @@ data class SystemNowPlaying(
 
 /**
  * Reads active system media playback metadata and artwork via MediaSessionManager
- * to drive PulseFX's static blurred backdrop (falls back to a soft gradient when paused or missing).
+ * to drive PulseFX's static blurred backdrop and reliably detect active PulseDSP playback
+ * across all concurrent MediaControllers.
  */
 class SystemMediaObserver(context: Context) {
 
@@ -33,24 +36,18 @@ class SystemMediaObserver(context: Context) {
         appContext.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
     private val listenerComponent = ComponentName(appContext, PulseNotificationListener::class.java)
 
-    private var activeController: MediaController? = null
+    private val lock = Any()
+    private val tracked = LinkedHashMap<MediaSession.Token, Pair<MediaController, MediaController.Callback>>()
     private var started = false
 
     private val _nowPlaying = MutableStateFlow(SystemNowPlaying(hasNotificationAccess = hasNotificationListenerAccess()))
     val nowPlaying: StateFlow<SystemNowPlaying> = _nowPlaying.asStateFlow()
 
+    private val _isPulseDspPlaying = MutableStateFlow(false)
+    val isPulseDspPlaying: StateFlow<Boolean> = _isPulseDspPlaying.asStateFlow()
+
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-        bindBestController(controllers ?: emptyList())
-    }
-
-    private val controllerCallback = object : MediaController.Callback() {
-        override fun onPlaybackStateChanged(state: PlaybackState?) {
-            publishFromController(activeController)
-        }
-
-        override fun onMetadataChanged(metadata: MediaMetadata?) {
-            publishFromController(activeController)
-        }
+        bindControllers(controllers ?: emptyList())
     }
 
     fun hasNotificationListenerAccess(): Boolean {
@@ -64,6 +61,8 @@ class SystemMediaObserver(context: Context) {
     fun start() {
         val hasAccess = hasNotificationListenerAccess()
         if (!hasAccess) {
+            detachAllControllers()
+            _isPulseDspPlaying.value = false
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
             return
         }
@@ -83,13 +82,14 @@ class SystemMediaObserver(context: Context) {
     fun refresh() {
         val hasAccess = hasNotificationListenerAccess()
         if (!hasAccess) {
-            detachController()
+            detachAllControllers()
+            _isPulseDspPlaying.value = false
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
             return
         }
         try {
             val sessions = mediaSessionManager.getActiveSessions(listenerComponent)
-            bindBestController(sessions)
+            bindControllers(sessions)
         } catch (_: SecurityException) {
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
         }
@@ -103,31 +103,71 @@ class SystemMediaObserver(context: Context) {
             }
             started = false
         }
-        detachController()
+        detachAllControllers()
+        _isPulseDspPlaying.value = false
     }
 
-    private fun bindBestController(controllers: List<MediaController>) {
-        val best = controllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        } ?: controllers.firstOrNull()
+    private fun bindControllers(controllers: List<MediaController>) {
+        synchronized(lock) {
+            val activeTokens = controllers.map { it.sessionToken }.toSet()
+            val toRemove = tracked.keys.filter { it !in activeTokens }
+            toRemove.forEach { token ->
+                val (ctrl, cb) = tracked.remove(token) ?: return@forEach
+                try {
+                    ctrl.unregisterCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
 
-        if (best?.sessionToken != activeController?.sessionToken) {
-            detachController()
-            activeController = best
-            activeController?.registerCallback(controllerCallback)
+            for (ctrl in controllers) {
+                val token = ctrl.sessionToken
+                if (token !in tracked) {
+                    val cb = object : MediaController.Callback() {
+                        override fun onPlaybackStateChanged(state: PlaybackState?) {
+                            publishSnapshot()
+                        }
+
+                        override fun onMetadataChanged(metadata: MediaMetadata?) {
+                            publishSnapshot()
+                        }
+                    }
+                    try {
+                        ctrl.registerCallback(cb)
+                        tracked[token] = ctrl to cb
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
         }
+        publishSnapshot()
+    }
+
+    private fun detachAllControllers() {
+        synchronized(lock) {
+            tracked.values.forEach { (ctrl, cb) ->
+                try {
+                    ctrl.unregisterCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            tracked.clear()
+        }
+    }
+
+    private fun publishSnapshot() {
+        val controllers = synchronized(lock) { tracked.values.map { it.first } }
+        val pulseDspPlaying = controllers.any {
+            it.packageName == AudioSessionTracker.PULSEDSP_PACKAGE && isPlayingState(it.playbackState?.state)
+        }
+        _isPulseDspPlaying.value = pulseDspPlaying
+
+        val best = controllers.firstOrNull { isPlayingState(it.playbackState?.state) }
+            ?: controllers.firstOrNull()
         publishFromController(best)
     }
 
-    private fun detachController() {
-        activeController?.let {
-            try {
-                it.unregisterCallback(controllerCallback)
-            } catch (_: Throwable) {
-            }
-        }
-        activeController = null
-    }
+    private fun isPlayingState(state: Int?): Boolean =
+        state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
 
     private fun publishFromController(controller: MediaController?) {
         val hasAccess = hasNotificationListenerAccess()
@@ -136,7 +176,7 @@ class SystemMediaObserver(context: Context) {
             return
         }
 
-        val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        val playing = isPlayingState(controller.playbackState?.state)
         val meta = controller.metadata
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
         val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)

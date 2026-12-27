@@ -117,6 +117,35 @@ class DynamicsProcessingMapperTest {
                 nowPlayingIsPlaying = true
             )
         )
+        assertTrue(
+            DynamicsProcessingMapper.shouldAutoBypassForPulseDsp(
+                autoBypassEnabled = true,
+                pulseDspSessionActive = false,
+                nowPlayingPackage = "com.spotify.music",
+                nowPlayingIsPlaying = true,
+                pulseDspMediaPlaying = true
+            )
+        )
+    }
+
+    @Test
+    fun selectMuteTargetSessionsNeverReturnsZeroOrOwnSession() {
+        assertTrue(DynamicsProcessingMapper.selectMuteTargetSessions(emptySet()).isEmpty())
+        assertTrue(DynamicsProcessingMapper.selectMuteTargetSessions(setOf(-1, 0)).isEmpty())
+
+        val filtered = DynamicsProcessingMapper.selectMuteTargetSessions(
+            openAppSessions = setOf(-5, 0, 101, 202, 303),
+            ownSessionId = 202
+        )
+        assertEquals(setOf(101, 303), filtered)
+        assertFalse(0 in filtered)
+        assertFalse(202 in filtered)
+
+        val many = (1..30).toSet()
+        assertEquals(
+            DynamicsProcessingMapper.MAX_TRACKED_SESSIONS,
+            DynamicsProcessingMapper.selectMuteTargetSessions(many).size
+        )
     }
 
     @Test
