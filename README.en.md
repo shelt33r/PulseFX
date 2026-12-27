@@ -1,10 +1,7 @@
 [Русский](README.md) | **English**
 
-<p align="center">
-  <img src=".github/assets/icon.png" width="96" height="96" alt="PulseFX" />
-</p>
-
 # PulseFX
+![PulseFX](.github/assets/header.png)
 
 System-wide Android audio DSP processor powered by a native C++17 **`CoreDSP`** engine, the `DynamicsProcessing` API, and Jetpack Compose Material 3.
 
