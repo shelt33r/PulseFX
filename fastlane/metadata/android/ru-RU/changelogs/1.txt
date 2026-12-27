@@ -1,0 +1,4 @@
+- Первый релиз PulseFX v1.0.0 для Android
+- Нативное ядро C++17 CoreDSP в связке с Android DynamicsProcessing API
+- Автоопределение выходов, профили устройств и парсер пресетов AutoEq
+- Опциональные сервисы Root и Shizuku, интерфейс Material 3 (RU/EN)

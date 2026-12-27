@@ -1,0 +1,23 @@
+PulseFX — системный аудиопроцессор DSP для Android на базе нативного C++17 ядра CoreDSP, API Android DynamicsProcessing и интерфейса Jetpack Compose Material 3.
+
+Обработка звука и двойной бэкенд
+- Нативные C++17 модули CoreDSP: параметрический BiquadEQ, компрессор, PeakLimiter, LoudnessMeter и lock-free RingBuffer через JNI
+- Двойной бэкенд обработки: NativeFxEngine и Android DynamicsProcessingEngine
+- Встроенная защита SystemSafetyMonitor для предотвращения искажений и перегрузок
+- Индикация в реальном времени: StandardGrMeter, LoudnessMeter и отслеживание сессий AudioSessionTracker
+
+Профили устройств и AutoEq
+- Автоматическое определение аудиовыхода (AudioDeviceDetector): динамики, проводные наушники, Bluetooth и USB-ЦАП
+- Индивидуальные профили и маршрутизация для каждого устройства через AudioDeviceRouter и ProfileManager
+- Встроенный парсер пресетов AutoEq для быстрой коррекции АЧХ наушников
+
+Режимы работы (Обычный / Root / Shizuku)
+- Обычный режим: работа без Root через системный API Android DynamicsProcessing
+- Опциональный режим Shizuku: расширенный контроль аудиосессий через PulseFxShizukuService без получения Root
+- Опциональный режим Root: полный системный доступ к аудиосессиям через PulseFxRootService
+
+Интерфейс и открытый код
+- Интерфейс Material 3 с экранами Home, Profiles, Root и Settings
+- Динамические размытые фоны из обложек с кэшированием (ArtworkBackdropCache)
+- Русская и английская локализация
+- Бесплатное приложение с открытым исходным кодом, без рекламы и аналитики

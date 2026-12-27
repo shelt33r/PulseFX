@@ -1,0 +1,4 @@
+- Initial v1.0.0 release of PulseFX for Android
+- Native C++17 CoreDSP engine paired with Android DynamicsProcessing API
+- Automatic output detection, per-device routing, profiles, and AutoEq preset parser
+- Optional Root and Shizuku privileged services with Material 3 RU/EN UI
