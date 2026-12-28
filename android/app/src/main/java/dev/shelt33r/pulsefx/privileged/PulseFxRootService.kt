@@ -7,6 +7,7 @@ import androidx.annotation.Keep
 import com.topjohnwu.superuser.ipc.RootService
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 
 /**
  * libsu 6.0.0 RootService running directly in a root daemon process (UID 0).
@@ -54,14 +55,20 @@ class PulseFxRootService : RootService() {
     override fun onBind(intent: Intent): IBinder = binder
 
     private fun runRootCmd(command: String): Pair<Int, String> {
+        var proc: java.lang.Process? = null
         return try {
-            val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
+            proc = ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start()
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val err = BufferedReader(InputStreamReader(proc.errorStream)).use { it.readText() }
-            val code = proc.waitFor()
-            code to (out.ifBlank { err }).trim()
+            val finished = proc.waitFor(5, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return -1 to "command timeout"
+            }
+            proc.exitValue() to out.trim()
         } catch (t: Throwable) {
             -1 to (t.message ?: "exec failed")
+        } finally {
+            runCatching { proc?.destroy() }
         }
     }
 

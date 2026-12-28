@@ -59,6 +59,10 @@ class SystemAudioCaptureBridge(
 
     private var lastSampleRate: Int = 48000
     private var lastMediaProjection: MediaProjection? = null
+    @Volatile
+    private var activeRecord: AudioRecord? = null
+    @Volatile
+    private var activeTrack: AudioTrack? = null
     private var lastExcludePulseDsp: Boolean = true
     private var suspendedForCall = false
 
@@ -79,6 +83,9 @@ class SystemAudioCaptureBridge(
         lastSampleRate = sampleRate
         lastExcludePulseDsp = excludePulseDsp
         if (mediaProjection != null) {
+            if (lastMediaProjection != null && lastMediaProjection !== mediaProjection) {
+                runCatching { lastMediaProjection?.stop() }
+            }
             lastMediaProjection = mediaProjection
         }
         suspendedForCall = false
@@ -213,6 +220,8 @@ class SystemAudioCaptureBridge(
             lastError = null
         )
 
+        activeRecord = audioRecord
+        activeTrack = audioTrack
         captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val pcm = FloatArray(FRAMES_PER_CHUNK * 2)
@@ -325,6 +334,8 @@ class SystemAudioCaptureBridge(
                     audioTrack.release()
                 } catch (_: Throwable) {
                 }
+                activeRecord = null
+                activeTrack = null
                 ownAudioSessionId = 0
                 nativeEngine.resetDsp()
             }
@@ -354,11 +365,15 @@ class SystemAudioCaptureBridge(
     fun stop() {
         suspendedForCall = false
         stopInternal()
+        runCatching { lastMediaProjection?.stop() }
+        lastMediaProjection = null
         _state.value = CaptureBridgeState(running = false, isAudioActive = false, source = CaptureSourceType.NONE)
     }
 
     private fun stopInternal() {
         running.set(false)
+        runCatching { activeRecord?.stop() }
+        runCatching { activeTrack?.stop() }
         captureThread?.let { t ->
             t.interrupt()
             try {
@@ -367,6 +382,8 @@ class SystemAudioCaptureBridge(
             }
         }
         captureThread = null
+        activeRecord = null
+        activeTrack = null
         ownAudioSessionId = 0
         nativeEngine.resetDsp()
     }

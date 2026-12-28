@@ -33,7 +33,10 @@ class PulseFxService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForegroundCompat(buildNotification(modeLabel = "Standard", statusLabel = "Active"))
+        if (!startForegroundCompat(buildNotification(modeLabel = "Standard", statusLabel = "Active"))) {
+            stopSelf()
+            return
+        }
 
         val app = application as PulseFXApplication
         scope.launch {
@@ -52,8 +55,10 @@ class PulseFxService : Service() {
                 }
                 modeStr to statusStr
             }.collect { (modeStr, statusStr) ->
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification(modeStr, statusStr))
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(modeStr, statusStr))
+                }
             }
         }
     }
@@ -69,12 +74,18 @@ class PulseFxService : Service() {
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && data != null) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        buildNotification(modeLabel = "CoreDSP", statusLabel = "Starting capture..."),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    )
+                    val startedFg = runCatching {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            buildNotification(modeLabel = "CoreDSP", statusLabel = "Starting capture..."),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        )
+                    }.isSuccess
+                    if (!startedFg) {
+                        app.fxController.showBanner("MediaProjection foreground service denied")
+                        return START_NOT_STICKY
+                    }
                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                     val projection = try {
                         mpm.getMediaProjection(resultCode, data)
@@ -108,7 +119,7 @@ class PulseFxService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
+    private fun startForegroundCompat(notification: Notification): Boolean = try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -118,6 +129,9 @@ class PulseFxService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        true
+    } catch (_: Exception) {
+        false
     }
 
     private fun buildNotification(modeLabel: String, statusLabel: String): Notification {

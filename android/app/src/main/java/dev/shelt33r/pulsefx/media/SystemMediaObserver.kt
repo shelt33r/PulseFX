@@ -74,7 +74,7 @@ class SystemMediaObserver(context: Context) {
             mediaSessionManager.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent)
             started = true
             refresh()
-        } catch (_: SecurityException) {
+        } catch (_: Throwable) {
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
         }
     }
@@ -90,7 +90,7 @@ class SystemMediaObserver(context: Context) {
         try {
             val sessions = mediaSessionManager.getActiveSessions(listenerComponent)
             bindControllers(sessions)
-        } catch (_: SecurityException) {
+        } catch (_: Throwable) {
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
         }
     }
@@ -156,13 +156,16 @@ class SystemMediaObserver(context: Context) {
 
     private fun publishSnapshot() {
         val controllers = synchronized(lock) { tracked.values.map { it.first } }
-        val pulseDspPlaying = controllers.any {
-            it.packageName == AudioSessionTracker.PULSEDSP_PACKAGE && isPlayingState(it.playbackState?.state)
+        val pulseDspPlaying = controllers.any { ctrl ->
+            runCatching {
+                ctrl.packageName == AudioSessionTracker.PULSEDSP_PACKAGE && isPlayingState(ctrl.playbackState?.state)
+            }.getOrDefault(false)
         }
         _isPulseDspPlaying.value = pulseDspPlaying
 
-        val best = controllers.firstOrNull { isPlayingState(it.playbackState?.state) }
-            ?: controllers.firstOrNull()
+        val best = controllers.firstOrNull { ctrl ->
+            runCatching { isPlayingState(ctrl.playbackState?.state) }.getOrDefault(false)
+        } ?: controllers.firstOrNull()
         publishFromController(best)
     }
 
@@ -176,15 +179,17 @@ class SystemMediaObserver(context: Context) {
             return
         }
 
-        val playing = isPlayingState(controller.playbackState?.state)
-        val meta = controller.metadata
-        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
-        val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-        val pkg = controller.packageName
+        val playing = runCatching { isPlayingState(controller.playbackState?.state) }.getOrDefault(false)
+        val meta = runCatching { controller.metadata }.getOrNull()
+        val title = runCatching { meta?.getString(MediaMetadata.METADATA_KEY_TITLE) }.getOrNull()
+        val artist = runCatching { meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) }.getOrNull()
+        val pkg = runCatching { controller.packageName }.getOrNull()
 
         val bitmap = if (playing) {
-            meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            runCatching {
+                meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                    ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            }.getOrNull()
         } else {
             null
         }

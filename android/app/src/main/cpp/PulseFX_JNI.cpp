@@ -51,6 +51,9 @@ Java_dev_shelt33r_pulsefx_audio_NativeFxEngine_nativeProcessInPlace(
     auto* pipeline = fromHandle(handle);
     if (!pipeline || !data || frames <= 0) return;
 
+    const jsize len = env->GetArrayLength(data);
+    if (len < 0 || frames > len / 2) return;
+
     jboolean isCopy = JNI_FALSE;
     void* raw = env->GetPrimitiveArrayCritical(data, &isCopy);
     if (!raw) return;

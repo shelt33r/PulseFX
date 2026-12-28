@@ -1,10 +1,16 @@
 package dev.shelt33r.pulsefx.audio
 
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
 /**
  * Safe JNI wrapper around the native C++17 CoreDSP pipeline (libpulsefx_native.so).
  */
 class NativeFxEngine {
 
+    private val handleLock = ReentrantReadWriteLock()
+    @Volatile
     private var handle: Long = 0L
     val isAvailable: Boolean
 
@@ -20,58 +26,75 @@ class NativeFxEngine {
     }
 
     fun setSampleRate(sampleRate: Double) {
-        if (handle != 0L) nativeSetSampleRate(handle, sampleRate)
+        handleLock.read {
+            if (handle != 0L) nativeSetSampleRate(handle, sampleRate)
+        }
     }
 
     fun resetDsp() {
-        if (handle != 0L) nativeResetDsp(handle)
+        handleLock.read {
+            if (handle != 0L) nativeResetDsp(handle)
+        }
     }
 
     fun triggerSafeRamp() {
-        if (handle != 0L) nativeTriggerSafeRamp(handle)
+        handleLock.read {
+            if (handle != 0L) nativeTriggerSafeRamp(handle)
+        }
     }
 
     fun processInPlace(interleavedStereo: FloatArray, frames: Int) {
-        if (handle == 0L || frames <= 0) return
-        nativeProcessInPlace(handle, interleavedStereo, frames)
+        if (frames <= 0 || frames > interleavedStereo.size / 2) return
+        handleLock.read {
+            if (handle != 0L) {
+                nativeProcessInPlace(handle, interleavedStereo, frames)
+            }
+        }
     }
 
     fun applySettings(settings: DSPSettings) {
-        if (handle == 0L) return
-        nativeSetGlobalBypass(handle, settings.globalBypass)
-        nativeSetPreampDb(handle, settings.preampDb)
-        nativeSetCompressorBypass(handle, settings.compressorBypass)
-        nativeSetCompressorPreset(handle, settings.compressorPreset.rawValue)
-        nativeSetCompressorParams(
-            handle,
-            settings.compressorThresholdDb,
-            settings.compressorRatio,
-            settings.compressorAttackMs,
-            settings.compressorReleaseMs,
-            settings.compressorMix
-        )
-        nativeSetCompressorMakeupDb(handle, settings.compressorMakeupDb)
-        nativeSetCompressorSidechainHpfHz(handle, settings.compressorSidechainHpfHz)
-        nativeSetCompressorOutputDb(handle, settings.compressorOutputDb)
-        nativeSetPostEqOutputDb(handle, settings.postEqOutputDb)
-        nativeSetEqBypass(handle, settings.eqBypass)
-        settings.eqBands.forEachIndexed { idx, gain ->
-            nativeSetEqBand(handle, idx, gain)
+        handleLock.read {
+            val h = handle
+            if (h == 0L) return
+            nativeSetGlobalBypass(h, settings.globalBypass)
+            nativeSetPreampDb(h, settings.preampDb)
+            nativeSetCompressorBypass(h, settings.compressorBypass)
+            nativeSetCompressorPreset(h, settings.compressorPreset.rawValue)
+            nativeSetCompressorParams(
+                h,
+                settings.compressorThresholdDb,
+                settings.compressorRatio,
+                settings.compressorAttackMs,
+                settings.compressorReleaseMs,
+                settings.compressorMix
+            )
+            nativeSetCompressorMakeupDb(h, settings.compressorMakeupDb)
+            nativeSetCompressorSidechainHpfHz(h, settings.compressorSidechainHpfHz)
+            nativeSetCompressorOutputDb(h, settings.compressorOutputDb)
+            nativeSetPostEqOutputDb(h, settings.postEqOutputDb)
+            nativeSetEqBypass(h, settings.eqBypass)
+            settings.eqBands.forEachIndexed { idx, gain ->
+                nativeSetEqBand(h, idx, gain)
+            }
+            nativeSetLimiterEnabled(h, settings.limiterEnabled)
+            nativeSetStereoWidth(h, settings.stereoWidth)
         }
-        nativeSetLimiterEnabled(handle, settings.limiterEnabled)
-        nativeSetStereoWidth(handle, settings.stereoWidth)
     }
 
     fun getCompressorGainReductionDb(): Float =
-        if (handle != 0L) nativeGetCompressorGrDb(handle) else 0f
+        handleLock.read { if (handle != 0L) nativeGetCompressorGrDb(handle) else 0f }
 
     fun isZeroCpuBypass(): Boolean =
-        if (handle != 0L) nativeIsZeroCpuBypass(handle) else true
+        handleLock.read { if (handle != 0L) nativeIsZeroCpuBypass(handle) else true }
 
     fun release() {
-        if (handle != 0L) {
-            nativeDestroy(handle)
+        val toDestroy = handleLock.write {
+            val h = handle
             handle = 0L
+            h
+        }
+        if (toDestroy != 0L) {
+            nativeDestroy(toDestroy)
         }
     }
 

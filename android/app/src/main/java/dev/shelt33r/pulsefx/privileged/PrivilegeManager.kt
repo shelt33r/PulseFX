@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -290,6 +291,8 @@ class PrivilegeManager(private val context: Context) {
                         "Capture bypass returned false (uid=${current.uid})"
                     }
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 _status.value = _status.value.copy(lastMessage = t.message ?: "Bypass toggle failed")
             }
@@ -316,6 +319,7 @@ class PrivilegeManager(private val context: Context) {
     }
 
     fun release() {
+        scope.cancel()
         unbind()
         try {
             Shizuku.removeBinderReceivedListener(binderReceivedListener)

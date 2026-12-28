@@ -5,6 +5,7 @@ import android.os.Process
 import androidx.annotation.Keep
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -76,14 +77,20 @@ class PulseFxShizukuService : IPulseFxPrivilegedBridge.Stub {
     }
 
     private fun runCmd(command: String): Pair<Int, String> {
+        var proc: java.lang.Process? = null
         return try {
-            val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
+            proc = ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start()
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val err = BufferedReader(InputStreamReader(proc.errorStream)).use { it.readText() }
-            val code = proc.waitFor()
-            code to (out.ifBlank { err }).trim()
+            val finished = proc.waitFor(5, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return -1 to "command timeout"
+            }
+            proc.exitValue() to out.trim()
         } catch (t: Throwable) {
             -1 to (t.message ?: "exec failed")
+        } finally {
+            runCatching { proc?.destroy() }
         }
     }
 

@@ -57,8 +57,8 @@ class StandardGrMeter(context: Context) {
     @Synchronized
     fun sampleGainReductionDb(settings: DSPSettings): Float {
         val v = visualizer ?: return 0f
-        if (!v.enabled) return 0f
         return try {
+            if (!v.enabled) return 0f
             val status = v.getMeasurementPeakRms(measurement)
             if (status != Visualizer.SUCCESS) {
                 return 0f

@@ -15,6 +15,7 @@ import dev.shelt33r.pulsefx.ui.theme.UiPreferencesManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -260,6 +261,7 @@ class PulseFxController(
         sessionTracker.stop()
         mediaObserver.stop()
         safetyMonitor.stop()
+        deviceDetector.stop()
         refreshDiagnostics()
     }
 
@@ -461,6 +463,8 @@ class PulseFxController(
         standardGrMeter.release()
         safetyMonitor.release()
         deviceDetector.stop()
+        onRequestMediaProjection = null
+        scope.cancel()
         nativeEngine.release()
     }
 }
