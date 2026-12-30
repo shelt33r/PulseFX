@@ -131,11 +131,11 @@ void BiquadEQ::updateBandCoeffs(size_t bandIndex) noexcept {
     }
 
     const double invA0 = 1.0 / a0;
-    coeffs_[bandIndex].b0 = b0 * invA0;
-    coeffs_[bandIndex].b1 = b1 * invA0;
-    coeffs_[bandIndex].b2 = b2 * invA0;
-    coeffs_[bandIndex].a1 = a1 * invA0;
-    coeffs_[bandIndex].a2 = a2 * invA0;
+    coeffs_[bandIndex].b0 = static_cast<float>(b0 * invA0);
+    coeffs_[bandIndex].b1 = static_cast<float>(b1 * invA0);
+    coeffs_[bandIndex].b2 = static_cast<float>(b2 * invA0);
+    coeffs_[bandIndex].a1 = static_cast<float>(a1 * invA0);
+    coeffs_[bandIndex].a2 = static_cast<float>(a2 * invA0);
 }
 
 void BiquadEQ::process(float* interleaved, size_t frames) noexcept {
@@ -148,34 +148,44 @@ void BiquadEQ::process(float* interleaved, size_t frames) noexcept {
             continue;
         }
 
-        const Coeffs c = coeffs_[b];
+        const float b0 = coeffs_[b].b0;
+        const float b1 = coeffs_[b].b1;
+        const float b2 = coeffs_[b].b2;
+        const float a1 = coeffs_[b].a1;
+        const float a2 = coeffs_[b].a2;
         State& s = state_[b];
+        float z1L = s.z1L;
+        float z2L = s.z2L;
+        float z1R = s.z1R;
+        float z2R = s.z2R;
 
         for (size_t i = 0; i < frames; ++i) {
-            const float rawL = interleaved[i * 2];
-            const float rawR = interleaved[i * 2 + 1];
-            const double xL = std::isfinite(rawL) ? static_cast<double>(rawL) : 0.0;
-            const double xR = std::isfinite(rawR) ? static_cast<double>(rawR) : 0.0;
+            const float xL = interleaved[i * 2];
+            const float xR = interleaved[i * 2 + 1];
 
-            const double yL = c.b0 * xL + s.z1L;
-            s.z1L = c.b1 * xL - c.a1 * yL + s.z2L;
-            s.z2L = c.b2 * xL - c.a2 * yL;
+            const float yL = b0 * xL + z1L;
+            z1L = b1 * xL - a1 * yL + z2L;
+            z2L = b2 * xL - a2 * yL;
 
-            const double yR = c.b0 * xR + s.z1R;
-            s.z1R = c.b1 * xR - c.a1 * yR + s.z2R;
-            s.z2R = c.b2 * xR - c.a2 * yR;
+            const float yR = b0 * xR + z1R;
+            z1R = b1 * xR - a1 * yR + z2R;
+            z2R = b2 * xR - a2 * yR;
 
-            interleaved[i * 2] = std::isfinite(yL) ? static_cast<float>(yL) : 0.0f;
-            interleaved[i * 2 + 1] = std::isfinite(yR) ? static_cast<float>(yR) : 0.0f;
+            interleaved[i * 2] = yL;
+            interleaved[i * 2 + 1] = yR;
         }
 
         // Avoid denormal state (very slow on many ARM cores) and non-finite poisoning.
-        auto flush = [](double& v) {
-            if (!std::isfinite(v) || std::fabs(v) < 1e-25) {
-                v = 0.0;
+        auto flush = [](float& v) {
+            if (!std::isfinite(v) || std::fabs(v) < 1e-20f) {
+                v = 0.0f;
             }
         };
-        flush(s.z1L); flush(s.z2L); flush(s.z1R); flush(s.z2R);
+        flush(z1L); flush(z2L); flush(z1R); flush(z2R);
+        s.z1L = z1L;
+        s.z2L = z2L;
+        s.z1R = z1R;
+        s.z2R = z2R;
     }
 }
 

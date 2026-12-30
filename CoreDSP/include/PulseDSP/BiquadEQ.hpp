@@ -29,13 +29,13 @@ public:
 
 private:
     struct Coeffs {
-        double b0{1.0}, b1{0.0}, b2{0.0};
-        double a1{0.0}, a2{0.0};
+        float b0{1.0f}, b1{0.0f}, b2{0.0f};
+        float a1{0.0f}, a2{0.0f};
     };
 
     struct State {
-        double z1L{0.0}, z2L{0.0};
-        double z1R{0.0}, z2R{0.0};
+        float z1L{0.0f}, z2L{0.0f};
+        float z1R{0.0f}, z2R{0.0f};
     };
 
     void updateBandCoeffs(size_t bandIndex) noexcept;

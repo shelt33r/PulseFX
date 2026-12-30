@@ -141,6 +141,12 @@ void pulse_dsp_set_stereo_width(PulseDSPHandle handle, float width) {
     }
 }
 
+void pulse_dsp_set_pitch_semitones(PulseDSPHandle handle, float semitones) {
+    if (handle) {
+        handle->pipeline.setPitchSemitones(semitones);
+    }
+}
+
 int32_t pulse_dsp_is_zero_cpu_bypass(PulseDSPHandle handle) {
     return (handle && handle->pipeline.isZeroCpuBypass()) ? 1 : 0;
 }

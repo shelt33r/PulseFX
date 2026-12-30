@@ -3,6 +3,7 @@
 #include "PulseDSP/BiquadEQ.hpp"
 #include "PulseDSP/Compressor.hpp"
 #include "PulseDSP/PeakLimiter.hpp"
+#include "PulseDSP/PitchShifter.hpp"
 #include "PulseDSP/RingBuffer.hpp"
 #include <array>
 #include <atomic>
@@ -87,6 +88,26 @@ public:
     void setStereoWidth(float width) noexcept;
     float stereoWidth() const noexcept { return stereoWidth_.load(std::memory_order_relaxed); }
 
+    /// Mono Sub-Bass cutoff in Hz: 0 = off (zero-CPU bypass), 60..200 Hz = Side-channel Butterworth HPF.
+    void setBassMonoHz(float hz) noexcept;
+    float bassMonoHz() const noexcept { return bassMonoHz_.load(std::memory_order_relaxed); }
+
+    /// Attenuation-only L/R balance in dB: < 0 attenuates Right, > 0 attenuates Left (clamped -6..+6 dB).
+    void setBalanceDb(float db) noexcept;
+    float balanceDb() const noexcept { return balanceDb_.load(std::memory_order_relaxed); }
+
+    /// Headphone crossfeed amount: 0.0 = off (zero-CPU bypass), 1.0 = full gentle ~0.25 ms / ~700 Hz blend.
+    void setCrossfeedLevel(float level) noexcept;
+    float crossfeedLevel() const noexcept { return crossfeedLevel_.load(std::memory_order_relaxed); }
+
+    /// A/B Auto Gain Match: when enabled, matches bypassed dry level to processed wet RMS level.
+    void setAutoGainMatch(bool enabled) noexcept;
+    bool autoGainMatch() const noexcept { return autoGainMatch_.load(std::memory_order_relaxed); }
+
+    /// Real-time granular pitch shift in semitones (-12..+12; 0.0 = Zero-CPU bypass).
+    void setPitchSemitones(float semitones) noexcept;
+    float pitchSemitones() const noexcept { return pitchSemitones_.load(std::memory_order_relaxed); }
+
     /// Returns true when global bypass is enabled OR all DSP stages are effectively bypassed / unity.
     bool isZeroCpuBypass() const noexcept;
 
@@ -111,6 +132,8 @@ public:
 private:
     void consumePendingFlagsRT() noexcept;
     void syncEQParamsRT() noexcept;
+    void syncBassMonoCoeffsRT() noexcept;
+    void syncCrossfeedCoeffRT() noexcept;
     void applyPreampAndFadeRT(float* interleaved, size_t frames) noexcept;
     void sanitizeInputRT(float* interleaved, size_t frames) noexcept;
     void processBlockChunkRT(float* interleaved, size_t frames) noexcept;
@@ -121,6 +144,7 @@ private:
     Compressor compressor_;
     BiquadEQ eq_;
     PeakLimiter limiter_;
+    PitchShifter pitchShifter_;
 
     std::atomic<double> sampleRate_{48000.0};
     std::atomic<bool> globalBypass_{false};
@@ -153,14 +177,43 @@ private:
 
     std::atomic<bool> limiterEnabled_{false};
     std::atomic<float> stereoWidth_{1.0f};
+    std::atomic<float> bassMonoHz_{0.0f};
+    std::atomic<bool> bassMonoDirty_{true};
+    std::atomic<float> balanceDb_{0.0f};
+    std::atomic<float> balanceGainL_{1.0f};
+    std::atomic<float> balanceGainR_{1.0f};
+    std::atomic<float> crossfeedLevel_{0.0f};
+    std::atomic<bool> autoGainMatch_{false};
+    std::atomic<float> pitchSemitones_{0.0f};
 
     // Real-time smoothed parameters, anti-click fade-in & bypass crossfade state.
     float smoothedReplayGainLin_{1.0f};
     float smoothedOutputGainLin_{1.0f};
     float smoothedPostEqGainLin_{1.0f};
     float smoothedStereoWidth_{1.0f};
+    float smoothedBalL_{1.0f};
+    float smoothedBalR_{1.0f};
     float smoothedBypassWet_{1.0f};
     size_t fadeInSamplesRemaining_{0};
+
+    // Mono Sub-Bass 2nd-order Butterworth HPF state (Side channel only)
+    float bmB0_{1.0f}, bmB1_{0.0f}, bmB2_{0.0f}, bmA1_{0.0f}, bmA2_{0.0f};
+    float bmZ1_{0.0f}, bmZ2_{0.0f};
+
+    // Headphone crossfeed (~0.25 ms delay + 1st-order ~700 Hz LPF)
+    static constexpr size_t kCrossfeedMaxDelay = 64;
+    std::array<float, kCrossfeedMaxDelay> cfDelayL_{};
+    std::array<float, kCrossfeedMaxDelay> cfDelayR_{};
+    size_t cfWriteIdx_{0};
+    size_t cfDelaySamples_{12};
+    float cfLpfCoeff_{0.09f};
+    float cfLpfStateL_{0.0f};
+    float cfLpfStateR_{0.0f};
+    double cfCachedSampleRate_{0.0};
+
+    // A/B Auto Gain Match EMA state
+    float matchedDryGain_{1.0f};
+    float smoothedMatchedDryGain_{1.0f};
 
     // Pre-allocated dry scratch buffer for click-free A/B bypass crossfading (zero heap allocs).
     std::array<float, kMaxScratchFrames * 2> dryScratch_{};

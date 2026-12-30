@@ -1,3 +1,4 @@
+#include "PulseDSP/AudioFlingerEffectABI.h"
 #include "PulseDSP/BiquadEQ.hpp"
 #include "PulseDSP/Compressor.hpp"
 #include "PulseDSP/DSPPipeline.hpp"
@@ -8,8 +9,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -385,6 +388,135 @@ void testLoudnessMeter() {
     pulse_loudness_destroy(ch);
 }
 
+void testAudioFlingerEffect() {
+    assert(AELI.tag == AUDIO_EFFECT_LIBRARY_TAG);
+    assert(AELI.version == EFFECT_LIBRARY_API_VERSION);
+
+    effect_descriptor_t desc{};
+    assert(AELI.get_descriptor(&PULSEFX_EFFECT_UUID, &desc) == 0);
+    assert(std::memcmp(&desc.type, &PULSEFX_EFFECT_TYPE_UUID, sizeof(effect_uuid_t)) == 0);
+    assert(std::memcmp(&desc.uuid, &PULSEFX_EFFECT_UUID, sizeof(effect_uuid_t)) == 0);
+    assert((desc.flags & EFFECT_FLAG_INSERT_LAST) == EFFECT_FLAG_INSERT_LAST);
+
+    effect_handle_t handle = nullptr;
+    assert(AELI.create_effect(&PULSEFX_EFFECT_UUID, 0, 0, &handle) == 0);
+    assert(handle != nullptr && *handle != nullptr);
+
+    auto sendCmd = [handle](uint32_t code, uint32_t cmdSize, void* cmdData, uint32_t* replySize, void* replyData) {
+        return (*handle)->command(handle, code, cmdSize, cmdData, replySize, replyData);
+    };
+
+    int32_t reply = -1;
+    uint32_t replySize = sizeof(reply);
+    assert(sendCmd(EFFECT_CMD_INIT, 0, nullptr, &replySize, &reply) == 0);
+    assert(reply == 0);
+
+    auto setParamI32 = [&](int32_t paramId, int32_t value) {
+        uint8_t buf[sizeof(effect_param_header_t) + sizeof(int32_t) + sizeof(int32_t)]{};
+        effect_param_header_t hdr{0, sizeof(int32_t), sizeof(int32_t)};
+        std::memcpy(buf, &hdr, sizeof(hdr));
+        std::memcpy(buf + sizeof(hdr), &paramId, sizeof(paramId));
+        std::memcpy(buf + sizeof(hdr) + sizeof(int32_t), &value, sizeof(value));
+        int32_t st = -1;
+        uint32_t rs = sizeof(st);
+        assert(sendCmd(EFFECT_CMD_SET_PARAM, sizeof(buf), buf, &rs, &st) == 0);
+        assert(st == 0);
+    };
+
+    auto setParamF32 = [&](int32_t paramId, float value) {
+        uint8_t buf[sizeof(effect_param_header_t) + sizeof(int32_t) + sizeof(float)]{};
+        effect_param_header_t hdr{0, sizeof(int32_t), sizeof(float)};
+        std::memcpy(buf, &hdr, sizeof(hdr));
+        std::memcpy(buf + sizeof(hdr), &paramId, sizeof(paramId));
+        std::memcpy(buf + sizeof(hdr) + sizeof(int32_t), &value, sizeof(value));
+        int32_t st = -1;
+        uint32_t rs = sizeof(st);
+        assert(sendCmd(EFFECT_CMD_SET_PARAM, sizeof(buf), buf, &rs, &st) == 0);
+        assert(st == 0);
+    };
+
+    auto getParamF32 = [&](int32_t paramId) -> float {
+        uint8_t req[sizeof(effect_param_header_t) + sizeof(int32_t)]{};
+        effect_param_header_t hdr{0, sizeof(int32_t), 0};
+        std::memcpy(req, &hdr, sizeof(hdr));
+        std::memcpy(req + sizeof(hdr), &paramId, sizeof(paramId));
+        uint8_t resp[sizeof(effect_param_header_t) + sizeof(int32_t) + sizeof(float)]{};
+        uint32_t rs = sizeof(resp);
+        assert(sendCmd(EFFECT_CMD_GET_PARAM, sizeof(req), req, &rs, resp) == 0);
+        float out = 0.0f;
+        std::memcpy(&out, resp + sizeof(effect_param_header_t) + sizeof(int32_t), sizeof(out));
+        return out;
+    };
+
+    auto getParamI32 = [&](int32_t paramId) -> int32_t {
+        uint8_t req[sizeof(effect_param_header_t) + sizeof(int32_t)]{};
+        effect_param_header_t hdr{0, sizeof(int32_t), 0};
+        std::memcpy(req, &hdr, sizeof(hdr));
+        std::memcpy(req + sizeof(hdr), &paramId, sizeof(paramId));
+        uint8_t resp[sizeof(effect_param_header_t) + sizeof(int32_t) + sizeof(int32_t)]{};
+        uint32_t rs = sizeof(resp);
+        assert(sendCmd(EFFECT_CMD_GET_PARAM, sizeof(req), req, &rs, resp) == 0);
+        int32_t out = 0;
+        std::memcpy(&out, resp + sizeof(effect_param_header_t) + sizeof(int32_t), sizeof(out));
+        return out;
+    };
+
+    assert(getParamI32(PULSEFX_PARAM_GET_API_VERSION) == PULSEFX_EFFECT_API_VERSION);
+    assert(getParamI32(PULSEFX_PARAM_GET_ZERO_CPU_BYPASS) == 1);
+    assert(std::fabs(getParamF32(PULSEFX_PARAM_GET_SAMPLE_RATE) - 48000.0f) < 1.0f);
+
+    // Float32 in-place & accumulate
+    effect_config_t cfg{};
+    cfg.inputCfg.samplingRate = 48000u;
+    cfg.inputCfg.channels = AUDIO_CHANNEL_OUT_STEREO;
+    cfg.inputCfg.format = AUDIO_FORMAT_PCM_FLOAT;
+    cfg.inputCfg.accessMode = EFFECT_BUFFER_ACCESS_READ;
+    cfg.outputCfg.samplingRate = 48000u;
+    cfg.outputCfg.channels = AUDIO_CHANNEL_OUT_STEREO;
+    cfg.outputCfg.format = AUDIO_FORMAT_PCM_FLOAT;
+    cfg.outputCfg.accessMode = EFFECT_BUFFER_ACCESS_WRITE;
+    replySize = sizeof(reply);
+    assert(sendCmd(EFFECT_CMD_SET_CONFIG, sizeof(cfg), &cfg, &replySize, &reply) == 0);
+    assert(reply == 0);
+
+    // Disabled -> -ENODATA
+    std::vector<float> fbuf(512 * 2);
+    fillSine(fbuf, 1000.0, 0.5, 48000.0);
+    audio_buffer_t inBuf{512, {fbuf.data()}};
+    audio_buffer_t outBuf{512, {fbuf.data()}};
+    assert((*handle)->process(handle, &inBuf, &outBuf) == -ENODATA);
+
+    replySize = sizeof(reply);
+    assert(sendCmd(EFFECT_CMD_ENABLE, 0, nullptr, &replySize, &reply) == 0);
+    assert(getParamI32(PULSEFX_PARAM_GET_ENABLED) == 1);
+
+    setParamI32(PULSEFX_PARAM_COMP_BYPASS, 0);
+    setParamF32(PULSEFX_PARAM_STEREO_WIDTH, 1.3f);
+    setParamI32(PULSEFX_PARAM_LIMITER_ENABLED, 1);
+    setParamI32(PULSEFX_PARAM_EQ_BYPASS, 0);
+    assert(getParamI32(PULSEFX_PARAM_GET_ZERO_CPU_BYPASS) == 0);
+
+    assert((*handle)->process(handle, &inBuf, &outBuf) == 0);
+    assert(getParamF32(PULSEFX_PARAM_GET_COMP_GR_DB) <= 0.0f);
+
+    // Int16 out-of-place
+    cfg.inputCfg.format = AUDIO_FORMAT_PCM_16_BIT;
+    cfg.outputCfg.format = AUDIO_FORMAT_PCM_16_BIT;
+    cfg.outputCfg.accessMode = EFFECT_BUFFER_ACCESS_WRITE;
+    replySize = sizeof(reply);
+    assert(sendCmd(EFFECT_CMD_SET_CONFIG, sizeof(cfg), &cfg, &replySize, &reply) == 0);
+    std::vector<int16_t> s16in(512 * 2, 8000);
+    std::vector<int16_t> s16out(512 * 2, 0);
+    audio_buffer_t inS16{512, {s16in.data()}};
+    audio_buffer_t outS16{512, {s16out.data()}};
+    assert((*handle)->process(handle, &inS16, &outS16) == 0);
+
+    replySize = sizeof(reply);
+    assert(sendCmd(EFFECT_CMD_DISABLE, 0, nullptr, &replySize, &reply) == 0);
+    assert(getParamI32(PULSEFX_PARAM_GET_ENABLED) == 0);
+    assert(AELI.release_effect(handle) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -396,6 +528,7 @@ int main() {
     testNaNInfAndDenormalSafety();
     testDeClickingBypassAndZeroCpu();
     testLoudnessMeter();
+    testAudioFlingerEffect();
     std::printf("All PulseFX CoreDSP unit tests passed.\n");
     return 0;
 }

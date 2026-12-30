@@ -40,6 +40,7 @@ void pulse_dsp_set_eq_bypass(PulseDSPHandle handle, int32_t bypass);
 void pulse_dsp_set_eq_band(PulseDSPHandle handle, size_t band_index, float gain_db);
 void pulse_dsp_set_limiter_enabled(PulseDSPHandle handle, int32_t enabled);
 void pulse_dsp_set_stereo_width(PulseDSPHandle handle, float width);
+void pulse_dsp_set_pitch_semitones(PulseDSPHandle handle, float semitones);
 int32_t pulse_dsp_is_zero_cpu_bypass(PulseDSPHandle handle);
 
 void pulse_dsp_process_inplace(PulseDSPHandle handle, float* interleaved, size_t frames);
