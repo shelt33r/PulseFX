@@ -1,0 +1,6 @@
+id=pulsefx_coredsp
+name=PulseFX CoreDSP Audio Engine
+version=v1.1.0
+versionCode=2
+author=shelt33r
+description=Universal system-wide C++17 CoreDSP AudioFlinger effect (Android 9-15+, Magisk / KernelSU / KSU Next / APatch / metamount / AML).
