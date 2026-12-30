@@ -9,12 +9,12 @@
 
 ## Возможности
 
-- **Нативный C++17 движок (`CoreDSP`)**: параметрический `BiquadEQ`, `Compressor`, `PeakLimiter`, `LoudnessMeter` и lock-free `RingBuffer` через `PulseDSP_CAPI` / `PulseFX_JNI`.
-- **Гибкая архитектура обработки**: поддержка нативного движка (`NativeFxEngine`) и системного `DynamicsProcessingEngine` (`DynamicsProcessingMapper`) с безопасным мониторингом (`SystemSafetyMonitor`).
+- **Нативный C++17 движок (`CoreDSP`)**: параметрический `BiquadEQ`, `Compressor`, `PeakLimiter`, `PitchShifter` в реальном времени (Signalsmith Stretch), `LoudnessMeter` и lock-free `RingBuffer` через `PulseDSP_CAPI` и нативный ABI эффекта AudioFlinger (`AudioFlingerEffect`, `libpulsefx_effect.so`).
+- **Модуль Magisk / KernelSU**: универсальный модуль системного аудиоэффекта для `arm64-v8a` и `armeabi-v7a` (`module/`) с поддержкой AML.
+- **Гибкая архитектура обработки**: поддержка нативного модуля AudioFlinger (`NativeModuleEngine`) и системного `DynamicsProcessingEngine` (`DynamicsProcessingMapper`) с безопасным мониторингом (`SystemSafetyMonitor`).
 - **Профили и AutoEq**: автоматическое определение аудиоустройства (`AudioDeviceDetector`), маршрутизация (`AudioDeviceRouter`), парсер пресетов AutoEq (`AutoEqParser`) и менеджер профилей (`ProfileManager`).
-- **Замер уровня и GR**: `StandardGrMeter`, `LoudnessMeter`, отслеживание активных аудиосессий (`AudioSessionTracker`).
-- **Привилегированный режим (опционально)**: интеграция с Root и Shizuku (`PulseFxRootService`, `PulseFxShizukuService`).
-- **Интерфейс Material 3**: экраны `Home`, `Profiles`, `Root`, `Settings`, фоны из обложек (`ArtworkBackdropCache`) и локализация RU/EN (`AppStrings`).
+- **Замер уровня, сессии и интеграция**: `StandardGrMeter`, `LoudnessMeter`, `AudioSessionTracker`, `PulseFxBootReceiver` и плитка быстрых настроек (`PulseFxTileService`).
+- **Интерфейс Material 3**: экраны `Home`, `Profiles`, `Root`, `Settings` и локализация RU/EN (`AppStrings`).
 
 ---
 
@@ -23,13 +23,18 @@
 ```text
 PulseFX/
 ├── CoreDSP/                  # C++17 DSP-ядро + unit-тесты (ASan + UBSan)
-│   ├── include/PulseDSP/
+│   ├── include/
+│   │   ├── PulseDSP/         # Заголовки CoreDSP и AudioFlingerEffectABI.h
+│   │   └── third_party/      # Signalsmith Stretch (MIT)
 │   ├── src/
 │   └── tests/
+├── module/                   # Модуль аудиоэффекта Magisk / KernelSU (arm64-v8a, armeabi-v7a)
+│   ├── CMakeLists.txt
+│   └── template/
 ├── android/                  # Kotlin + Jetpack Compose Material 3 (API 28–35)
-│   └── app/src/main/cpp/     # PulseFX_JNI.cpp
 ├── .github/workflows/
-│   └── build-android.yml
+│   ├── build-android.yml
+│   └── build-module.yml
 ├── SPEC.md
 ├── README.md                 # Документация (EN)
 └── README.ru.md              # Документация (RU)
@@ -44,11 +49,16 @@ PulseFX/
 ```sh
 # Тесты C++17 CoreDSP (ASan + UBSan)
 g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -ICoreDSP/include CoreDSP/src/*.cpp CoreDSP/tests/test_coredsp.cpp -o test_coredsp
+  -ICoreDSP/include -isystem CoreDSP/include/third_party/signalsmith \
+  CoreDSP/src/*.cpp CoreDSP/tests/test_coredsp.cpp -o test_coredsp
 ./test_coredsp
 
 # Android unit-тесты и сборка
 gradle -p android testDebugUnitTest assembleRelease
 ```
 
-В CI (`.github/workflows/build-android.yml`) сборка запускается вручную (`workflow_dispatch`) или по тегу `v*`. Имя артефакта: `PulseFX-<versionName>-<short_sha>-apk`.
+CI запускается вручную (`workflow_dispatch`) или по тегу `v*`:
+- `.github/workflows/build-android.yml` → `PulseFX-<versionName>-<short_sha>.apk` (артефакт: `PulseFX-<versionName>-<short_sha>-apk`)
+- `.github/workflows/build-module.yml` → `PulseFX-CoreDSP-Module-<versionName>-<short_sha>.zip` (артефакт: `PulseFX-CoreDSP-Module-<versionName>-<short_sha>-zip`)
+
+При пуше тега `v*` оба workflow автоматически прикрепляют файлы к GitHub Release.
