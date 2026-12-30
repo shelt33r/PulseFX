@@ -713,7 +713,8 @@ int32_t pulsefx_lib_get_descriptor(const effect_uuid_t* uuid,
 
 } // namespace
 
-extern "C" PULSEFX_EXPORT audio_effect_library_t AELI = {
+extern "C" {
+PULSEFX_EXPORT audio_effect_library_t AELI = {
     AUDIO_EFFECT_LIBRARY_TAG,
     EFFECT_LIBRARY_API_VERSION,
     "PulseFX CoreDSP",
@@ -722,3 +723,4 @@ extern "C" PULSEFX_EXPORT audio_effect_library_t AELI = {
     pulsefx_lib_release,
     pulsefx_lib_get_descriptor
 };
+} // extern "C"
