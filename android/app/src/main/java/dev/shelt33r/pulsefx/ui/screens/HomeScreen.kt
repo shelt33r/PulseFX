@@ -165,6 +165,10 @@ fun HomeScreen(
                                     AudioDeviceType.SPEAKER -> s.deviceSpeaker
                                 }
                             )
+                            if (!activeDevice.codecName.isNullOrBlank()) {
+                                append(" · ")
+                                append(activeDevice.codecName)
+                            }
                             if (!activeProfileName.isNullOrBlank()) {
                                 append(" · ")
                                 append(activeProfileName)

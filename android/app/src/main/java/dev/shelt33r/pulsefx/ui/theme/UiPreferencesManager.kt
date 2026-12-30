@@ -1,6 +1,7 @@
 package dev.shelt33r.pulsefx.ui.theme
 
 import android.content.Context
+import dev.shelt33r.pulsefx.audio.DynamicsVariant
 import dev.shelt33r.pulsefx.audio.ProcessingMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,11 +31,7 @@ enum class PulseFontOption(
     val title: String,
     val subtitle: String
 ) {
-    ONEST("onest", "Onest", "Современный UI-гротеск под русский и латиницу"),
-    NUNITO("nunito", "Nunito", "Округлый гротеск с полной кириллицей"),
     NUNITO_QUICKSAND("nunito_quicksand", "Nunito + Quicksand", "Латиница и цифры из Lune, кириллица Nunito"),
-    GOOGLE_SANS_FLEX("google_sans_flex", "Google Sans Flex Plus", "Современный геометрический шрифт Google"),
-    INTER("inter", "Inter", "Чёткий UI-гротеск в духе Apple SF Pro"),
     SYSTEM("system", "Системный", "Шрифт устройства по умолчанию");
 
     companion object {
@@ -63,16 +60,6 @@ class UiPreferencesManager(context: Context) {
     )
     val oledModeEnabled: StateFlow<Boolean> = _oledModeEnabled.asStateFlow()
 
-    private val _backdropBlurEnabled = MutableStateFlow(
-        prefs.getBoolean(KEY_BACKDROP_BLUR, true)
-    )
-    val backdropBlurEnabled: StateFlow<Boolean> = _backdropBlurEnabled.asStateFlow()
-
-    private val _backdropDarkness = MutableStateFlow(
-        prefs.getFloat(KEY_BACKDROP_DARKNESS, 1.15f).coerceIn(0f, 2.5f)
-    )
-    val backdropDarkness: StateFlow<Float> = _backdropDarkness.asStateFlow()
-
     private val _autoSwitchProfiles = MutableStateFlow(
         prefs.getBoolean(KEY_AUTO_SWITCH_PROFILES, true)
     )
@@ -83,10 +70,40 @@ class UiPreferencesManager(context: Context) {
     )
     val autoBypassPulseDsp: StateFlow<Boolean> = _autoBypassPulseDsp.asStateFlow()
 
+    private val _startOnBoot = MutableStateFlow(
+        prefs.getBoolean(KEY_START_ON_BOOT, true)
+    )
+    val startOnBoot: StateFlow<Boolean> = _startOnBoot.asStateFlow()
+
+    private val _bypassedPackages = MutableStateFlow(
+        prefs.getStringSet(KEY_BYPASSED_PACKAGES, emptySet())?.toSet() ?: emptySet()
+    )
+    val bypassedPackages: StateFlow<Set<String>> = _bypassedPackages.asStateFlow()
+
+    private val _pitchEnabledPackages = MutableStateFlow(
+        prefs.getStringSet(KEY_PITCH_PACKAGES, emptySet())?.toSet() ?: emptySet()
+    )
+    val pitchEnabledPackages: StateFlow<Set<String>> = _pitchEnabledPackages.asStateFlow()
+
+    private val _pitchSemitones = MutableStateFlow(
+        prefs.getFloat(KEY_PITCH_SEMITONES, 0f).coerceIn(-12f, 12f)
+    )
+    val pitchSemitones: StateFlow<Float> = _pitchSemitones.asStateFlow()
+
+    private val _pitchGlobalFallback = MutableStateFlow(
+        prefs.getBoolean(KEY_PITCH_GLOBAL_FALLBACK, true)
+    )
+    val pitchGlobalFallback: StateFlow<Boolean> = _pitchGlobalFallback.asStateFlow()
+
     private val _processingMode = MutableStateFlow(
         ProcessingMode.fromRaw(prefs.getInt(KEY_PROCESSING_MODE, ProcessingMode.STANDARD_DYNAMICS.rawValue))
     )
     val processingMode: StateFlow<ProcessingMode> = _processingMode.asStateFlow()
+
+    private val _dynamicsVariant = MutableStateFlow(
+        DynamicsVariant.fromRaw(prefs.getInt(KEY_DYNAMICS_VARIANT, DynamicsVariant.FREQUENCY_RESOLUTION.rawValue))
+    )
+    val dynamicsVariant: StateFlow<DynamicsVariant> = _dynamicsVariant.asStateFlow()
 
     fun setFontOption(option: PulseFontOption) {
         if (_fontOption.value == option) return
@@ -106,19 +123,6 @@ class UiPreferencesManager(context: Context) {
         prefs.edit().putBoolean(KEY_OLED_MODE, enabled).apply()
     }
 
-    fun setBackdropBlurEnabled(enabled: Boolean) {
-        if (_backdropBlurEnabled.value == enabled) return
-        _backdropBlurEnabled.value = enabled
-        prefs.edit().putBoolean(KEY_BACKDROP_BLUR, enabled).apply()
-    }
-
-    fun setBackdropDarkness(darkness: Float) {
-        val clamped = darkness.coerceIn(0f, 2.5f)
-        if (_backdropDarkness.value == clamped) return
-        _backdropDarkness.value = clamped
-        prefs.edit().putFloat(KEY_BACKDROP_DARKNESS, clamped).apply()
-    }
-
     fun setAutoSwitchProfiles(enabled: Boolean) {
         if (_autoSwitchProfiles.value == enabled) return
         _autoSwitchProfiles.value = enabled
@@ -131,10 +135,82 @@ class UiPreferencesManager(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_BYPASS_PULSEDSP, enabled).apply()
     }
 
+    fun setStartOnBoot(enabled: Boolean) {
+        if (_startOnBoot.value == enabled) return
+        _startOnBoot.value = enabled
+        prefs.edit().putBoolean(KEY_START_ON_BOOT, enabled).apply()
+    }
+
+    fun addBypassedPackage(pkg: String) {
+        val clean = pkg.trim()
+        if (clean.isEmpty() || _bypassedPackages.value.contains(clean)) return
+        val next = _bypassedPackages.value + clean
+        _bypassedPackages.value = next
+        prefs.edit().putStringSet(KEY_BYPASSED_PACKAGES, next).apply()
+    }
+
+    fun removeBypassedPackage(pkg: String) {
+        if (!_bypassedPackages.value.contains(pkg)) return
+        val next = _bypassedPackages.value - pkg
+        _bypassedPackages.value = next
+        prefs.edit().putStringSet(KEY_BYPASSED_PACKAGES, next).apply()
+    }
+
+    fun toggleBypassedPackage(pkg: String) {
+        if (_bypassedPackages.value.contains(pkg)) {
+            removeBypassedPackage(pkg)
+        } else {
+            addBypassedPackage(pkg)
+        }
+    }
+
+    fun addPitchPackage(pkg: String) {
+        val clean = pkg.trim()
+        if (clean.isEmpty() || _pitchEnabledPackages.value.contains(clean)) return
+        val next = _pitchEnabledPackages.value + clean
+        _pitchEnabledPackages.value = next
+        prefs.edit().putStringSet(KEY_PITCH_PACKAGES, next).apply()
+    }
+
+    fun removePitchPackage(pkg: String) {
+        if (!_pitchEnabledPackages.value.contains(pkg)) return
+        val next = _pitchEnabledPackages.value - pkg
+        _pitchEnabledPackages.value = next
+        prefs.edit().putStringSet(KEY_PITCH_PACKAGES, next).apply()
+    }
+
+    fun togglePitchPackage(pkg: String) {
+        if (_pitchEnabledPackages.value.contains(pkg)) {
+            removePitchPackage(pkg)
+        } else {
+            addPitchPackage(pkg)
+        }
+    }
+
+    fun setPitchSemitones(semitones: Float) {
+        val clamped = if (semitones.isFinite()) semitones.coerceIn(-12f, 12f) else 0f
+        val snapped = if (kotlin.math.abs(clamped) < 0.05f) 0f else clamped
+        if (_pitchSemitones.value == snapped) return
+        _pitchSemitones.value = snapped
+        prefs.edit().putFloat(KEY_PITCH_SEMITONES, snapped).apply()
+    }
+
+    fun setPitchGlobalFallback(enabled: Boolean) {
+        if (_pitchGlobalFallback.value == enabled) return
+        _pitchGlobalFallback.value = enabled
+        prefs.edit().putBoolean(KEY_PITCH_GLOBAL_FALLBACK, enabled).apply()
+    }
+
     fun setProcessingMode(mode: ProcessingMode) {
         if (_processingMode.value == mode) return
         _processingMode.value = mode
         prefs.edit().putInt(KEY_PROCESSING_MODE, mode.rawValue).apply()
+    }
+
+    fun setDynamicsVariant(variant: DynamicsVariant) {
+        if (_dynamicsVariant.value == variant) return
+        _dynamicsVariant.value = variant
+        prefs.edit().putInt(KEY_DYNAMICS_VARIANT, variant.rawValue).apply()
     }
 
     private companion object {
@@ -142,10 +218,14 @@ class UiPreferencesManager(context: Context) {
         const val KEY_FONT_OPTION = "app_font_option"
         const val KEY_LANGUAGE = "app_language"
         const val KEY_OLED_MODE = "oled_mode_enabled"
-        const val KEY_BACKDROP_BLUR = "backdrop_blur_enabled"
-        const val KEY_BACKDROP_DARKNESS = "backdrop_darkness"
         const val KEY_AUTO_SWITCH_PROFILES = "auto_switch_profiles"
         const val KEY_AUTO_BYPASS_PULSEDSP = "auto_bypass_pulsedsp"
+        const val KEY_START_ON_BOOT = "start_on_boot"
+        const val KEY_BYPASSED_PACKAGES = "bypassed_packages"
+        const val KEY_PITCH_PACKAGES = "pitch_enabled_packages"
+        const val KEY_PITCH_SEMITONES = "pitch_semitones"
+        const val KEY_PITCH_GLOBAL_FALLBACK = "pitch_global_fallback"
         const val KEY_PROCESSING_MODE = "processing_mode"
+        const val KEY_DYNAMICS_VARIANT = "dynamics_variant"
     }
 }

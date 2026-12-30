@@ -168,8 +168,15 @@ fun ProfilesScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val deviceMeta = buildString {
+                                append(activeDevice.address ?: activeDevice.key)
+                                if (!activeDevice.codecName.isNullOrBlank()) {
+                                    append(" · ")
+                                    append(activeDevice.codecName)
+                                }
+                            }
                             Text(
-                                text = activeDevice.address ?: activeDevice.key,
+                                text = deviceMeta,
                                 style = PulseTheme.TechMonoStyle,
                                 color = PulseTheme.SecondaryText,
                                 maxLines = 1,

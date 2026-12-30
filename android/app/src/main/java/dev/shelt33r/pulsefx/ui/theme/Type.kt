@@ -27,52 +27,6 @@ import androidx.compose.ui.unit.sp
 import dev.shelt33r.pulsefx.R
 import java.util.concurrent.ConcurrentHashMap
 
-private fun variableFontFamily(@FontRes resId: Int): FontFamily = FontFamily(
-    Font(
-        resId = resId,
-        weight = FontWeight.Normal,
-        variationSettings = FontVariation.Settings(FontVariation.weight(400))
-    ),
-    Font(
-        resId = resId,
-        weight = FontWeight.Medium,
-        variationSettings = FontVariation.Settings(FontVariation.weight(500))
-    ),
-    Font(
-        resId = resId,
-        weight = FontWeight.SemiBold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(600))
-    ),
-    Font(
-        resId = resId,
-        weight = FontWeight.Bold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(700))
-    ),
-    Font(
-        resId = resId,
-        weight = FontWeight.ExtraBold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(800))
-    )
-)
-
-/** Open-source variable UI font families (SIL OFL) with explicit wght axis settings. */
-val OnestFontFamily: FontFamily = variableFontFamily(R.font.onest_variable)
-val NunitoFontFamily: FontFamily = variableFontFamily(R.font.nunito_variable)
-val GoogleSansFlexFontFamily: FontFamily = FontFamily(
-    Font(resId = R.font.google_sans_flex_regular, weight = FontWeight.Normal),
-    Font(resId = R.font.google_sans_flex_medium, weight = FontWeight.Medium),
-    Font(resId = R.font.google_sans_flex_semibold, weight = FontWeight.SemiBold),
-    Font(resId = R.font.google_sans_flex_bold, weight = FontWeight.Bold),
-    Font(resId = R.font.google_sans_flex_extrabold, weight = FontWeight.ExtraBold)
-)
-val InterFontFamily: FontFamily = FontFamily(
-    Font(resId = R.font.inter_regular, weight = FontWeight.Normal),
-    Font(resId = R.font.inter_medium, weight = FontWeight.Medium),
-    Font(resId = R.font.inter_semibold, weight = FontWeight.SemiBold),
-    Font(resId = R.font.inter_bold, weight = FontWeight.Bold),
-    Font(resId = R.font.inter_extrabold, weight = FontWeight.ExtraBold)
-)
-
 /**
  * Composite font family: Quicksand (from Lune) for Latin & digits,
  * falling back to Nunito for Cyrillic and missing glyphs on API 29+.
@@ -182,11 +136,7 @@ private object CompositeTypefaceLoader : AndroidFont.TypefaceLoader {
 }
 
 fun PulseFontOption.toFontFamily(): FontFamily = when (this) {
-    PulseFontOption.ONEST -> OnestFontFamily
-    PulseFontOption.NUNITO -> NunitoFontFamily
     PulseFontOption.NUNITO_QUICKSAND -> NunitoQuicksandFontFamily
-    PulseFontOption.GOOGLE_SANS_FLEX -> GoogleSansFlexFontFamily
-    PulseFontOption.INTER -> InterFontFamily
     PulseFontOption.SYSTEM -> FontFamily.Default
 }
 

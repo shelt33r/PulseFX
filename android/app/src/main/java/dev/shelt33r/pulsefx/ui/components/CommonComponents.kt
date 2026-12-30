@@ -21,101 +21,49 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.shelt33r.pulsefx.R
-import dev.shelt33r.pulsefx.media.SystemNowPlaying
-import dev.shelt33r.pulsefx.ui.theme.ArtworkBackdropCache
-import dev.shelt33r.pulsefx.ui.theme.BackdropResult
 import dev.shelt33r.pulsefx.ui.theme.LocalOledMode
 import dev.shelt33r.pulsefx.ui.theme.LocalStrings
 import dev.shelt33r.pulsefx.ui.theme.PulseTheme
 import dev.shelt33r.pulsefx.ui.theme.oledCardBorder
 
 /**
- * Generates a static StackBlur backdrop from the active MediaSession track artwork.
- * Falls back to a soft static gradient when music is paused, artwork is absent, or blur is off.
+ * Clean static dark or pure-black OLED backdrop with zero GPU shader cost.
  */
 @Composable
-fun SystemBlurredBackdrop(
-    nowPlaying: SystemNowPlaying,
-    blurEnabled: Boolean,
-    backdropDarkness: Float
-) {
+fun SystemBlurredBackdrop() {
     val oled = LocalOledMode.current
-    var backdrop by remember { mutableStateOf<BackdropResult?>(null) }
-
-    LaunchedEffect(nowPlaying.artworkKey, nowPlaying.isPlaying, blurEnabled, oled) {
-        val art = nowPlaying.artwork
-        val key = nowPlaying.artworkKey
-        if (oled || !blurEnabled || !nowPlaying.isPlaying || art == null || key == null) {
-            backdrop = null
-            return@LaunchedEffect
-        }
-        backdrop = ArtworkBackdropCache.getOrCreate(key, art)
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(if (oled) Color.Black else Color(0xFF0D0D0F))
     ) {
         if (!oled) {
-            val activeBackdrop = backdrop?.takeIf { !it.bitmap.isRecycled }
-            if (activeBackdrop != null) {
-                Image(
-                    bitmap = activeBackdrop.bitmap.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                val darkness = backdropDarkness.coerceIn(0f, 2.5f)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color.Black.copy(alpha = (0.28f * darkness).coerceAtMost(0.96f)),
-                                    Color.Black.copy(alpha = (0.48f * darkness).coerceAtMost(0.98f)),
-                                    Color.Black.copy(alpha = (0.76f * darkness).coerceAtMost(1f))
-                                )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(0xFF1A1018),
+                                Color(0xFF101014),
+                                Color(0xFF0B0B0D)
                             )
                         )
-                )
-            } else {
-                // Soft static gradient fallback (no continuous GPU shader cost)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color(0xFF1A1018),
-                                    Color(0xFF101014),
-                                    Color(0xFF0B0B0D)
-                                )
-                            )
-                        )
-                )
-            }
+                    )
+            )
         }
     }
 }

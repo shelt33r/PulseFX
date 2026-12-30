@@ -85,8 +85,6 @@ fun RootScreen(
     var selectedTab by remember { mutableStateOf(PulseFxTab.HOME) }
     val activeDevice by deviceDetector.activeDevice.collectAsState()
     val nowPlaying by mediaObserver.nowPlaying.collectAsState()
-    val blurEnabled by uiPreferences.backdropBlurEnabled.collectAsState()
-    val blurDarkness by uiPreferences.backdropDarkness.collectAsState()
     val bannerMessage by fxController.bannerMessage.collectAsState()
 
     LaunchedEffect(bannerMessage) {
@@ -100,11 +98,7 @@ fun RootScreen(
     val bottomContentPadding = navBarBottom + 96.dp
 
     Box(modifier = Modifier.fillMaxSize()) {
-        SystemBlurredBackdrop(
-            nowPlaying = nowPlaying,
-            blurEnabled = blurEnabled,
-            backdropDarkness = blurDarkness
-        )
+        SystemBlurredBackdrop()
 
         when (selectedTab) {
             PulseFxTab.HOME -> HomeScreen(

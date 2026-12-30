@@ -256,6 +256,14 @@ fun PulseDspControls(
                     onUpdateDsp { it.copy(compressorBypass = false, compressorMakeupDb = snapped) }
                 }
 
+                if (mode != ProcessingMode.FULL_COREDSP) {
+                    StatusPill(
+                        text = s.stereoWidthCoreDspHint,
+                        color = Color(0xFFFBBF24),
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+
                 DspParamSlider(
                     label = "Sidechain HPF",
                     valueText = "${dsp.compressorSidechainHpfHz.roundToInt()} Hz",
@@ -359,12 +367,36 @@ fun PulseDspControls(
 
                 DspParamSlider(
                     label = s.preampLabel,
-                    valueText = String.format(Locale.US, "%+.1f dB", dsp.preampDb),
+                    valueText = if (dsp.eqAutoPreamp && abs(dsp.eqAutoPreampDb) > 0.01f) {
+                        String.format(Locale.US, "%+.1f dB (auto %+.1f)", dsp.preampDb, dsp.effectivePreampDb)
+                    } else {
+                        String.format(Locale.US, "%+.1f dB", dsp.preampDb)
+                    },
                     value = dsp.preampDb,
                     range = -12f..12f
                 ) { raw ->
                     val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(-12f, 12f)
                     onUpdateDsp { it.copy(preampDb = snapped) }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(s.autoPreampLabel, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Color.White)
+                        Text(s.autoPreampSub, fontSize = 11.5.sp, color = PulseTheme.SecondaryText)
+                    }
+                    Switch(
+                        checked = dsp.eqAutoPreamp,
+                        onCheckedChange = { checked -> onUpdateDsp { it.copy(eqAutoPreamp = checked) } },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = PulseTheme.Accent
+                        )
+                    )
                 }
 
                 DSPSettings.eqFrequencies.forEachIndexed { idx, freq ->
@@ -455,6 +487,68 @@ fun PulseDspControls(
                         .align(Alignment.End)
                         .clickable { onUpdateDsp { it.copy(stereoWidth = 1.0f) } }
                         .padding(top = 4.dp, bottom = 2.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            HorizontalDivider(color = PulseTheme.DividerColor)
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Mono Sub-Bass (0 = off, 60..200 Hz)
+            DspParamSlider(
+                label = s.bassMonoLabel,
+                valueText = if (dsp.bassMonoHz < 20f) s.bassMonoOff else "${dsp.bassMonoHz.roundToInt()} Hz",
+                value = if (dsp.bassMonoHz < 20f) 50f else dsp.bassMonoHz,
+                range = 50f..200f
+            ) { raw ->
+                val next = if (raw < 58f) 0f else ((raw / 5f).roundToInt() * 5f).coerceIn(60f, 200f)
+                onUpdateDsp { it.copy(bassMonoHz = next) }
+            }
+
+            // Headphone Crossfeed (0..100%)
+            DspParamSlider(
+                label = s.crossfeedLabel,
+                valueText = "${(dsp.crossfeedLevel * 100f).roundToInt()}%",
+                value = dsp.crossfeedLevel * 100f,
+                range = 0f..100f
+            ) { raw ->
+                val snapped = ((raw / 5f).roundToInt() * 5f / 100f).coerceIn(0f, 1f)
+                onUpdateDsp { it.copy(crossfeedLevel = snapped) }
+            }
+
+            // L/R Balance (-6..+6 dB attenuation-only)
+            DspParamSlider(
+                label = s.balanceLabel,
+                valueText = when {
+                    abs(dsp.balanceDb) < 0.05f -> s.balanceCenter
+                    dsp.balanceDb < 0f -> String.format(Locale.US, "L %.1f dB", abs(dsp.balanceDb))
+                    else -> String.format(Locale.US, "R %.1f dB", abs(dsp.balanceDb))
+                },
+                value = dsp.balanceDb,
+                range = -6f..6f
+            ) { raw ->
+                val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(-6f, 6f)
+                onUpdateDsp { it.copy(balanceDb = if (abs(snapped) < 0.25f) 0f else snapped) }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(s.autoGainMatchLabel, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Color.White)
+                    Text(s.autoGainMatchSub, fontSize = 11.5.sp, color = PulseTheme.SecondaryText)
+                }
+                Switch(
+                    checked = dsp.autoGainMatch,
+                    onCheckedChange = { checked -> onUpdateDsp { it.copy(autoGainMatch = checked) } },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = PulseTheme.Accent
+                    )
                 )
             }
         }
