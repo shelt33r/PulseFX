@@ -1,12 +1,8 @@
 package dev.shelt33r.pulsefx.audio
 
 import android.content.Context
-import android.content.pm.PackageManager
-import android.media.projection.MediaProjection
-import android.os.Build
-import androidx.core.content.ContextCompat
+import android.media.AudioManager
 import dev.shelt33r.pulsefx.media.SystemMediaObserver
-import dev.shelt33r.pulsefx.privileged.PrivilegeManager
 import dev.shelt33r.pulsefx.profiles.AudioDeviceDetector
 import dev.shelt33r.pulsefx.profiles.AudioDeviceRouter
 import dev.shelt33r.pulsefx.profiles.ConnectedAudioDevice
@@ -14,8 +10,10 @@ import dev.shelt33r.pulsefx.profiles.ProfileManager
 import dev.shelt33r.pulsefx.ui.theme.UiPreferencesManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,33 +29,34 @@ data class EngineDiagnostics(
     val isIdleStandby: Boolean = false,
     val globalSessionAttached: Boolean = false,
     val attachedSessionCount: Int = 0,
+    val attachedSessionIds: List<Int> = emptyList(),
+    val effectEnabled: Boolean = false,
+    val hasControl: Boolean = false,
+    val pitchStatus: String = "Off",
     val hardwareSampleRate: Double = 48000.0,
     val actualBufferMs: Double = 0.0,
-    val captureSource: CaptureSourceType = CaptureSourceType.NONE,
     val lastError: String? = null
 )
 
 /**
- * Central orchestrator binding Standard Mode (DynamicsProcessing API 28+),
- * Full CoreDSP Mode (native C++17 DSPPipeline + Google Oboe), smart device profiles,
- * hearing protection, call/noisy safety, permission revocation fallback, and Zero-Overhead gating.
+ * Clean 2-mode zero-root runtime orchestrator:
+ * - STANDARD_DYNAMICS: Android DynamicsProcessing (API 28+, no module required).
+ * - FULL_COREDSP: System-wide C++17 CoreDSP AudioFlinger module (`libpulsefx_effect.so`, Global Session 0).
  */
 class PulseFxController(
     context: Context,
     private val uiPreferences: UiPreferencesManager,
     private val profileManager: ProfileManager,
     private val deviceDetector: AudioDeviceDetector,
-    val privilegeManager: PrivilegeManager,
     private val mediaObserver: SystemMediaObserver
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    val nativeEngine = NativeFxEngine()
+    val nativeModuleEngine = NativeModuleEngine()
     val dynamicsEngine = DynamicsProcessingEngine()
-    private val sessionMuter = SessionMuter()
     val sessionTracker = AudioSessionTracker(appContext)
-    val captureBridge = SystemAudioCaptureBridge(appContext, nativeEngine)
     val safetyMonitor = SystemSafetyMonitor(appContext)
     private val standardGrMeter = StandardGrMeter(appContext)
 
@@ -79,114 +78,130 @@ class PulseFxController(
     private val _isAutoBypassedForPulseDsp = MutableStateFlow(false)
     val isAutoBypassedForPulseDsp: StateFlow<Boolean> = _isAutoBypassedForPulseDsp.asStateFlow()
 
+    private val _isAutoBypassedForApp = MutableStateFlow(false)
+    val isAutoBypassedForApp: StateFlow<Boolean> = _isAutoBypassedForApp.asStateFlow()
+
+    val isNativeModuleInstalled: StateFlow<Boolean> = nativeModuleEngine.isInstalled
     val isScreenInteractive: StateFlow<Boolean> = safetyMonitor.isScreenInteractive
 
     private var started = false
     private var lastDevice: ConnectedAudioDevice? = null
-    private var pendingFullCoreDsp = false
-
-    var onRequestMediaProjection: (() -> Unit)? = null
+    private var standardIdleJob: Job? = null
+    private var grMeterActive = false
+    private var lastNowPlayingPackage: String? = null
+    private val pitchSyncTick = MutableStateFlow(0)
 
     init {
-        privilegeManager.onPrivilegeReady = {
-            if (pendingFullCoreDsp) {
-                pendingFullCoreDsp = false
-                setProcessingMode(ProcessingMode.FULL_COREDSP)
-            }
-        }
-
-        sessionTracker.onSessionsChanged = { sessions ->
-            if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
-                dynamicsEngine.syncSessions(sessions)
-            } else {
-                syncCoreDspMutingAndOutput()
-            }
-            refreshDiagnostics()
-        }
-
-        safetyMonitor.onBecomingNoisy = {
-            nativeEngine.triggerSafeRamp()
-            if (_processingMode.value == ProcessingMode.FULL_COREDSP) {
-                nativeEngine.resetDsp()
-            }
-        }
-
-        // Suspend Full CoreDSP audio capture cleanly during phone/VoIP calls.
+        dynamicsEngine.setVariant(uiPreferences.dynamicsVariant.value)
         scope.launch {
-            safetyMonitor.isInCallOrComm.collect { inCall ->
-                if (!started || _processingMode.value != ProcessingMode.FULL_COREDSP) return@collect
-                if (inCall) {
-                    sessionMuter.stop()
-                    captureBridge.suspendForCall()
-                } else {
-                    captureBridge.resumeAfterCall()
-                    syncCoreDspMutingAndOutput()
-                }
+            uiPreferences.dynamicsVariant.collect { variant ->
+                dynamicsEngine.setVariant(variant)
                 refreshDiagnostics()
             }
         }
 
-        // If privileged Shizuku/Root bridge is revoked while in Full CoreDSP Mode, fall back gracefully.
+        sessionTracker.onSessionsChanged = {
+            if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
+                val targets = resolvedStandardTargetSessions()
+                dynamicsEngine.syncSessions(targets)
+                if (grMeterActive) {
+                    standardGrMeter.setActive(true, targets.firstOrNull() ?: 0)
+                }
+            }
+            refreshDiagnostics()
+        }
+
+        sessionTracker.onPlaybackActiveChanged = { active ->
+            handlePlaybackStateChanged(active || mediaObserver.nowPlaying.value.isPlaying)
+        }
+
+        safetyMonitor.onBecomingNoisy = {
+            if (_processingMode.value == ProcessingMode.FULL_COREDSP) {
+                nativeModuleEngine.requestAntiClickFade()
+            }
+        }
+
         scope.launch {
-            privilegeManager.status.collect { status ->
-                if (!started || _processingMode.value != ProcessingMode.FULL_COREDSP) return@collect
-                val cap = captureBridge.state.value
-                if (cap.running &&
-                    !status.bridgeConnected &&
-                    !status.capturePermissionsGranted &&
-                    cap.source != CaptureSourceType.PLAYBACK_CAPTURE
-                ) {
-                    sessionMuter.stop()
-                    captureBridge.stop()
-                    dynamicsEngine.start(effectiveSettings(_dspSettings.value), sessionTracker.currentSessionIds())
-                    _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
-                    uiPreferences.setProcessingMode(ProcessingMode.STANDARD_DYNAMICS)
-                    showBanner("Privilege lost — switched to Standard Mode")
+            safetyMonitor.isInCallOrComm.collect {
+                if (started) refreshDiagnostics()
+            }
+        }
+
+        // Track active media playback so Standard Mode idles cleanly without polling.
+        scope.launch {
+            mediaObserver.nowPlaying.collect { np ->
+                val pkgChanged = lastNowPlayingPackage != np.packageName
+                lastNowPlayingPackage = np.packageName
+                handlePlaybackStateChanged(np.isPlaying || sessionTracker.isPlaybackActive.value)
+                if (started && pkgChanged && _processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
+                    val targets = resolvedStandardTargetSessions()
+                    dynamicsEngine.syncSessions(targets)
+                    if (grMeterActive) {
+                        standardGrMeter.setActive(true, targets.firstOrNull() ?: 0)
+                    }
                     refreshDiagnostics()
                 }
             }
         }
 
-        scope.launch {
-            captureBridge.state.collect { cap ->
-                _isAudioActive.value = if (_processingMode.value == ProcessingMode.FULL_COREDSP) {
-                    cap.isAudioActive && !cap.idleStandby && !cap.suspendedForCall
-                } else {
-                    safetyMonitor.isMusicActive()
-                }
-                refreshDiagnostics()
-            }
-        }
-
-        // Track active media playback so UI / Standard Mode know when audio is playing.
-        scope.launch {
-            mediaObserver.nowPlaying.collect { np ->
-                if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
-                    _isAudioActive.value = np.isPlaying || safetyMonitor.isMusicActive()
-                }
-            }
-        }
-
-        // Auto-bypass PulseFX while PulseDSP player is playing to prevent double processing.
+        // Auto-bypass PulseFX while PulseDSP player or a user-selected bypassed app is playing.
         scope.launch {
             combine(
                 uiPreferences.autoBypassPulseDsp,
+                uiPreferences.bypassedPackages,
                 sessionTracker.isPulseDspSessionActive,
                 mediaObserver.isPulseDspPlaying,
                 mediaObserver.nowPlaying
-            ) { enabled, sessionActive, pulseDspMediaPlaying, nowPlaying ->
-                DynamicsProcessingMapper.shouldAutoBypassForPulseDsp(
+            ) { enabled, bypassedPkgs, sessionActive, pulseDspMediaPlaying, nowPlaying ->
+                val pulseDspBypass = DynamicsProcessingMapper.shouldAutoBypassForPulseDsp(
                     autoBypassEnabled = enabled,
-                    pulseDspSessionActive = sessionActive,
+                    pulseDspSessionActive = if (nowPlaying.hasNotificationAccess) false else sessionActive,
                     nowPlayingPackage = nowPlaying.packageName,
                     nowPlayingIsPlaying = nowPlaying.isPlaying,
                     pulseDspMediaPlaying = pulseDspMediaPlaying
                 )
-            }.collect { shouldBypass ->
-                if (_isAutoBypassedForPulseDsp.value != shouldBypass) {
-                    _isAutoBypassedForPulseDsp.value = shouldBypass
+                val appBypass = nowPlaying.isPlaying &&
+                    !nowPlaying.packageName.isNullOrBlank() &&
+                    bypassedPkgs.contains(nowPlaying.packageName)
+                pulseDspBypass to appBypass
+            }.collect { (pulseDspBypass, appBypass) ->
+                if (_isAutoBypassedForPulseDsp.value != pulseDspBypass ||
+                    _isAutoBypassedForApp.value != appBypass
+                ) {
+                    _isAutoBypassedForPulseDsp.value = pulseDspBypass
+                    _isAutoBypassedForApp.value = appBypass
                     applyEffectiveSettings(_dspSettings.value)
-                    syncCoreDspMutingAndOutput()
+                    refreshDiagnostics()
+                }
+            }
+        }
+
+        // Per-app Pitch Shift (Full CoreDSP only): primary per-session AudioEffect + safe Global Session 0 fallback.
+        scope.launch {
+            combine(
+                _processingMode,
+                uiPreferences.pitchEnabledPackages,
+                uiPreferences.pitchSemitones,
+                uiPreferences.pitchGlobalFallback,
+                combine(
+                    sessionTracker.activeSessions,
+                    mediaObserver.playingPackages,
+                    _dspSettings,
+                    _isAutoBypassedForPulseDsp,
+                    _isAutoBypassedForApp
+                ) { sessions, playingPkgs, dsp, pulseBypass, appBypass ->
+                    PitchRuntimeState(sessions, playingPkgs, dsp.globalBypass || pulseBypass || appBypass)
+                }
+            ) { mode, pitchPkgs, semitones, allowFallback, runtime ->
+                computePitchCommand(mode, pitchPkgs, semitones, allowFallback, runtime)
+            }.combine(pitchSyncTick) { cmd, _ -> cmd }.collect { cmd ->
+                if (started) {
+                    nativeModuleEngine.syncPitch(
+                        targetSessions = cmd.targetSessions,
+                        semitones = cmd.sessionSemitones,
+                        globalFallbackSemitones = cmd.globalFallbackSemitones,
+                        reasonIfIdle = cmd.reasonIfIdle
+                    )
                     refreshDiagnostics()
                 }
             }
@@ -198,7 +213,9 @@ class PulseFxController(
                 val prev = lastDevice
                 lastDevice = device
                 if (prev != null && prev.key != device.key) {
-                    nativeEngine.triggerSafeRamp()
+                    if (_processingMode.value == ProcessingMode.FULL_COREDSP) {
+                        nativeModuleEngine.requestAntiClickFade()
+                    }
                     val bound = if (uiPreferences.autoSwitchProfiles.value) {
                         profileManager.profileForDevice(device.key)
                     } else {
@@ -230,22 +247,34 @@ class PulseFxController(
         deviceDetector.start()
         sessionTracker.start()
         mediaObserver.start()
+        nativeModuleEngine.refreshModuleAvailability()
+
         val eff = effectiveSettings(_dspSettings.value)
-        nativeEngine.applySettings(eff)
+        val isPlayingNow = sessionTracker.isPlaybackActive.value ||
+            mediaObserver.nowPlaying.value.isPlaying ||
+            safetyMonitor.isMusicActive()
+
         when (_processingMode.value) {
             ProcessingMode.STANDARD_DYNAMICS -> {
-                dynamicsEngine.start(eff, sessionTracker.currentSessionIds())
+                dynamicsEngine.start(
+                    eff,
+                    resolvedStandardTargetSessions(),
+                    startIdle = !isPlayingNow
+                )
             }
             ProcessingMode.FULL_COREDSP -> {
-                val ok = captureBridge.start(excludePulseDsp = uiPreferences.autoBypassPulseDsp.value)
+                val ok = nativeModuleEngine.start(eff)
                 if (!ok) {
-                    sessionMuter.stop()
                     _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
                     uiPreferences.setProcessingMode(ProcessingMode.STANDARD_DYNAMICS)
-                    dynamicsEngine.start(eff, sessionTracker.currentSessionIds())
-                    showBanner(captureBridge.state.value.lastError ?: "Fallback to Standard Mode")
+                    dynamicsEngine.start(
+                        eff,
+                        resolvedStandardTargetSessions(),
+                        startIdle = !isPlayingNow
+                    )
+                    showBanner(nativeModuleEngine.diagnostics.value.lastError ?: "CoreDSP Module unavailable — fallback to Standard")
                 } else {
-                    syncCoreDspMutingAndOutput()
+                    pitchSyncTick.value += 1
                 }
             }
         }
@@ -254,9 +283,10 @@ class PulseFxController(
 
     fun stopEngine() {
         started = false
+        standardIdleJob?.cancel()
+        standardIdleJob = null
         standardGrMeter.release()
-        sessionMuter.stop()
-        captureBridge.stop()
+        nativeModuleEngine.stop()
         dynamicsEngine.stop()
         sessionTracker.stop()
         mediaObserver.stop()
@@ -265,67 +295,47 @@ class PulseFxController(
         refreshDiagnostics()
     }
 
-    fun onMediaProjectionReady(projection: MediaProjection) {
-        pendingFullCoreDsp = false
-        setProcessingMode(ProcessingMode.FULL_COREDSP, mediaProjection = projection)
+    fun refreshModuleStatus(): Boolean {
+        val available = nativeModuleEngine.refreshModuleAvailability()
+        refreshDiagnostics()
+        return available
     }
 
-    fun setProcessingMode(mode: ProcessingMode, mediaProjection: MediaProjection? = null) {
-        if (_processingMode.value == mode && started && mediaProjection == null) return
+    fun setProcessingMode(mode: ProcessingMode) {
+        if (_processingMode.value == mode && started) return
         if (mode == ProcessingMode.FULL_COREDSP) {
-            if (mediaProjection == null) {
-                privilegeManager.refreshState()
-                val priv = privilegeManager.status.value
-                when {
-                    priv.rootAvailable && !priv.bridgeConnected -> {
-                        pendingFullCoreDsp = true
-                        privilegeManager.bindRootService()
-                        showBanner("Подключение Magisk RootService...")
-                        return
-                    }
-                    priv.shizukuRunning && !priv.shizukuPermissionGranted -> {
-                        pendingFullCoreDsp = true
-                        privilegeManager.requestShizukuPermission()
-                        showBanner("Запрос разрешения Shizuku...")
-                        return
-                    }
-                    priv.shizukuRunning && priv.shizukuPermissionGranted && !priv.bridgeConnected -> {
-                        pendingFullCoreDsp = true
-                        privilegeManager.bindShizukuService()
-                        showBanner("Подключение Shizuku UserService...")
-                        return
-                    }
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && onRequestMediaProjection != null -> {
-                        showBanner("Подтвердите захват аудио для Full CoreDSP")
-                        onRequestMediaProjection?.invoke()
-                        return
-                    }
-                }
-            }
-
             dynamicsEngine.stop()
-            val ok = captureBridge.start(
-                mediaProjection = mediaProjection,
-                excludePulseDsp = uiPreferences.autoBypassPulseDsp.value
-            )
+            standardGrMeter.setActive(false)
+            val ok = nativeModuleEngine.start(effectiveSettings(_dspSettings.value))
             if (!ok) {
-                sessionMuter.stop()
-                val err = captureBridge.state.value.lastError ?: "Full CoreDSP unavailable"
+                val err = nativeModuleEngine.diagnostics.value.lastError ?: "CoreDSP Module not installed"
                 showBanner(err)
-                dynamicsEngine.start(effectiveSettings(_dspSettings.value), sessionTracker.currentSessionIds())
+                val isPlayingNow = sessionTracker.isPlaybackActive.value ||
+                    mediaObserver.nowPlaying.value.isPlaying ||
+                    safetyMonitor.isMusicActive()
+                dynamicsEngine.start(
+                    effectiveSettings(_dspSettings.value),
+                    resolvedStandardTargetSessions(),
+                    startIdle = !isPlayingNow
+                )
                 _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
                 uiPreferences.setProcessingMode(ProcessingMode.STANDARD_DYNAMICS)
             } else {
                 _processingMode.value = ProcessingMode.FULL_COREDSP
                 uiPreferences.setProcessingMode(ProcessingMode.FULL_COREDSP)
-                syncCoreDspMutingAndOutput()
-                showBanner("Full CoreDSP Mode active")
+                pitchSyncTick.value += 1
+                showBanner("Full CoreDSP active (Global Session 0)")
             }
         } else {
-            pendingFullCoreDsp = false
-            sessionMuter.stop()
-            captureBridge.stop()
-            dynamicsEngine.start(effectiveSettings(_dspSettings.value), sessionTracker.currentSessionIds())
+            nativeModuleEngine.stop()
+            val isPlayingNow = sessionTracker.isPlaybackActive.value ||
+                mediaObserver.nowPlaying.value.isPlaying ||
+                safetyMonitor.isMusicActive()
+            dynamicsEngine.start(
+                effectiveSettings(_dspSettings.value),
+                resolvedStandardTargetSessions(),
+                startIdle = !isPlayingNow
+            )
             _processingMode.value = ProcessingMode.STANDARD_DYNAMICS
             uiPreferences.setProcessingMode(ProcessingMode.STANDARD_DYNAMICS)
             showBanner("Standard DynamicsProcessing active")
@@ -337,6 +347,11 @@ class PulseFxController(
         val next = transform(_dspSettings.value)
         _dspSettings.value = next
         next.save(appContext)
+        if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS && safetyMonitor.isMusicActive()) {
+            standardIdleJob?.cancel()
+            standardIdleJob = null
+            dynamicsEngine.setIdleStandby(false)
+        }
         applyEffectiveSettings(next)
         refreshDiagnostics()
     }
@@ -351,7 +366,14 @@ class PulseFxController(
         val next = profile.settings.copy(globalBypass = false)
         _dspSettings.value = next
         next.save(appContext)
-        nativeEngine.triggerSafeRamp()
+        if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS && safetyMonitor.isMusicActive()) {
+            standardIdleJob?.cancel()
+            standardIdleJob = null
+            dynamicsEngine.setIdleStandby(false)
+        }
+        if (_processingMode.value == ProcessingMode.FULL_COREDSP) {
+            nativeModuleEngine.requestAntiClickFade()
+        }
         applyEffectiveSettings(next)
         if (announce) {
             showBanner("Profile: ${profile.name}")
@@ -360,52 +382,49 @@ class PulseFxController(
     }
 
     private fun effectiveSettings(settings: DSPSettings): DSPSettings =
-        if (_isAutoBypassedForPulseDsp.value) settings.copy(globalBypass = true) else settings
+        if (_isAutoBypassedForPulseDsp.value || _isAutoBypassedForApp.value) {
+            settings.copy(globalBypass = true)
+        } else {
+            settings
+        }
 
     private fun applyEffectiveSettings(settings: DSPSettings) {
         val eff = effectiveSettings(settings)
-        nativeEngine.applySettings(eff)
-        if (_processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
-            dynamicsEngine.applySettings(eff)
-        } else {
-            syncCoreDspMutingAndOutput()
-        }
-    }
-
-    private fun syncCoreDspMutingAndOutput() {
-        if (_processingMode.value != ProcessingMode.FULL_COREDSP || !captureBridge.state.value.running) {
-            sessionMuter.stop()
-            captureBridge.setOutputSuppressed(true)
-            return
-        }
-        val eff = effectiveSettings(_dspSettings.value)
-        val bypassed = eff.globalBypass || eff.isZeroCpuBypass || _isAutoBypassedForPulseDsp.value
-        if (bypassed) {
-            sessionMuter.stop()
-            captureBridge.setOutputSuppressed(true)
-        } else {
-            sessionMuter.syncSessions(
-                sessionTracker.currentSessionIds(),
-                ownSessionId = captureBridge.ownAudioSessionId
-            )
-            captureBridge.setOutputSuppressed(!sessionMuter.hasMutedSessions())
+        when (_processingMode.value) {
+            ProcessingMode.STANDARD_DYNAMICS -> dynamicsEngine.applySettings(eff)
+            ProcessingMode.FULL_COREDSP -> nativeModuleEngine.applySettings(eff)
         }
     }
 
     fun setGrMeterActive(active: Boolean) {
+        grMeterActive = active
         if (active && _processingMode.value == ProcessingMode.STANDARD_DYNAMICS) {
-            val targetSession = sessionTracker.currentSessionIds().firstOrNull() ?: 0
+            val targetSession = resolvedStandardTargetSessions().firstOrNull() ?: 0
             standardGrMeter.setActive(true, targetSession)
         } else {
             standardGrMeter.setActive(false)
         }
     }
 
+    private fun resolvedStandardTargetSessions(): Set<Int> {
+        val sessions = sessionTracker.currentSessionIds()
+        val nowPlaying = mediaObserver.nowPlaying.value
+        val pkg = nowPlaying.packageName
+        if (nowPlaying.isPlaying &&
+            !pkg.isNullOrBlank() &&
+            pkg != AudioSessionTracker.PULSEDSP_PACKAGE &&
+            !sessionTracker.hasSessionForPackage(pkg)
+        ) {
+            return emptySet()
+        }
+        return sessions
+    }
+
     fun getCompressorGainReductionDb(): Float {
         val s = effectiveSettings(_dspSettings.value)
         if (s.globalBypass || s.compressorBypass) return 0f
         return if (_processingMode.value == ProcessingMode.FULL_COREDSP) {
-            nativeEngine.getCompressorGainReductionDb()
+            nativeModuleEngine.getCompressorGainReductionDb()
         } else {
             standardGrMeter.sampleGainReductionDb(s)
         }
@@ -421,50 +440,127 @@ class PulseFxController(
 
     fun refreshDiagnostics() {
         val s = effectiveSettings(_dspSettings.value)
-        val autoBypass = _isAutoBypassedForPulseDsp.value
+        val autoBypass = _isAutoBypassedForPulseDsp.value || _isAutoBypassedForApp.value
         val mode = _processingMode.value
         if (mode == ProcessingMode.FULL_COREDSP) {
-            val cap = captureBridge.state.value
+            val md = nativeModuleEngine.diagnostics.value
             _diagnostics.value = EngineDiagnostics(
                 mode = mode,
-                isRunning = cap.running,
-                isZeroCpuBypass = s.globalBypass || nativeEngine.isZeroCpuBypass(),
+                isRunning = started && md.attached && md.enabled,
+                isZeroCpuBypass = s.globalBypass || md.isZeroCpuBypass,
                 isAutoBypassedForPulseDsp = autoBypass,
-                isSuspendedForCall = cap.suspendedForCall,
-                isIdleStandby = cap.idleStandby,
-                globalSessionAttached = false,
-                attachedSessionCount = sessionMuter.mutedSessionIds.value.size,
-                hardwareSampleRate = cap.sampleRate.toDouble(),
-                actualBufferMs = cap.bufferMs,
-                captureSource = cap.source,
-                lastError = cap.lastError
+                isSuspendedForCall = safetyMonitor.isInCallOrComm.value,
+                isIdleStandby = false,
+                globalSessionAttached = md.attached,
+                attachedSessionCount = if (md.attached) 1 else 0,
+                attachedSessionIds = if (md.attached) listOf(0) else emptyList(),
+                effectEnabled = md.enabled,
+                hasControl = md.attached && md.enabled,
+                pitchStatus = md.pitchStatus,
+                hardwareSampleRate = md.sampleRate.toDouble(),
+                actualBufferMs = 0.0,
+                lastError = md.lastError
             )
         } else {
             val dp = dynamicsEngine.diagnostics.value
             _diagnostics.value = EngineDiagnostics(
                 mode = mode,
-                isRunning = started && dp.attachedSessions.isNotEmpty(),
+                isRunning = started && (dp.attachedSessions.isNotEmpty() || dp.isIdleStandby || s.globalBypass || s.isZeroCpuBypass),
                 isZeroCpuBypass = s.globalBypass || s.isZeroCpuBypass,
                 isAutoBypassedForPulseDsp = autoBypass,
                 isSuspendedForCall = safetyMonitor.isInCallOrComm.value,
-                isIdleStandby = false,
+                isIdleStandby = dp.isIdleStandby,
                 globalSessionAttached = dp.globalAttached,
                 attachedSessionCount = dp.attachedSessions.size,
-                hardwareSampleRate = 48000.0,
+                attachedSessionIds = dp.attachedSessions,
+                effectEnabled = dp.enabled,
+                hasControl = dp.hasControl,
+                hardwareSampleRate = queryOutputSampleRate().toDouble(),
                 actualBufferMs = 10.0,
-                captureSource = CaptureSourceType.NONE,
                 lastError = dp.lastError
             )
         }
     }
 
+    private fun handlePlaybackStateChanged(active: Boolean) {
+        _isAudioActive.value = active
+        if (_processingMode.value != ProcessingMode.STANDARD_DYNAMICS) return
+
+        if (active) {
+            standardIdleJob?.cancel()
+            standardIdleJob = null
+            dynamicsEngine.setIdleStandby(false)
+            refreshDiagnostics()
+        } else if (started && standardIdleJob == null) {
+            standardIdleJob = scope.launch {
+                delay(STANDARD_IDLE_GRACE_MS)
+                standardIdleJob = null
+                if (started &&
+                    _processingMode.value == ProcessingMode.STANDARD_DYNAMICS &&
+                    !sessionTracker.isPlaybackActive.value &&
+                    !mediaObserver.nowPlaying.value.isPlaying
+                ) {
+                    dynamicsEngine.setIdleStandby(true)
+                    refreshDiagnostics()
+                }
+            }
+        }
+    }
+
+    private fun queryOutputSampleRate(): Int {
+        val sr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        return if (sr != null && sr in 8000..192000) sr else 48000
+    }
+
     fun release() {
         stopEngine()
-        standardGrMeter.release()
-        safetyMonitor.release()
-        deviceDetector.stop()
-        onRequestMediaProjection = null
         scope.cancel()
-        nativeEngine.release()
+    }
+
+    private fun computePitchCommand(
+        mode: ProcessingMode,
+        pitchPkgs: Set<String>,
+        semitones: Float,
+        allowFallback: Boolean,
+        runtime: PitchRuntimeState
+    ): PitchCommand = when {
+        mode != ProcessingMode.FULL_COREDSP -> PitchCommand(emptySet(), 0f, 0f, "Off (Standard mode)")
+        runtime.bypassed -> PitchCommand(emptySet(), 0f, 0f, "Bypassed")
+        pitchPkgs.isEmpty() -> PitchCommand(emptySet(), 0f, 0f, "Off (no apps)")
+        kotlin.math.abs(semitones) < 0.01f -> PitchCommand(emptySet(), 0f, 0f, "Off (0.0 st)")
+        else -> {
+            val targetSessions = runtime.sessions
+                .filterValues { pkg -> pkg in pitchPkgs }
+                .keys
+            when {
+                targetSessions.isNotEmpty() ->
+                    PitchCommand(targetSessions, semitones, 0f, "Waiting")
+                !allowFallback ->
+                    PitchCommand(emptySet(), 0f, 0f, "Waiting (no session, fallback off)")
+                runtime.playingPackages.none { it in pitchPkgs } ->
+                    PitchCommand(emptySet(), 0f, 0f, "Idle (target app not playing)")
+                runtime.playingPackages.any { it !in pitchPkgs } ->
+                    PitchCommand(emptySet(), 0f, 0f, "Paused (other app playing)")
+                else ->
+                    PitchCommand(emptySet(), semitones, semitones, "Global fallback")
+            }
+        }
+    }
+
+    private data class PitchCommand(
+        val targetSessions: Set<Int>,
+        val sessionSemitones: Float,
+        val globalFallbackSemitones: Float,
+        val reasonIfIdle: String
+    )
+
+    private data class PitchRuntimeState(
+        val sessions: Map<Int, String>,
+        val playingPackages: Set<String>,
+        val bypassed: Boolean
+    )
+
+    private companion object {
+        const val STANDARD_IDLE_GRACE_MS = 12_000L
     }
 }

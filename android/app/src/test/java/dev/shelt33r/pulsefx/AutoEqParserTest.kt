@@ -106,4 +106,33 @@ class AutoEqParserTest {
         assertEquals(active.stereoWidth, restored.stereoWidth, 0.001f)
         assertEquals(active.limiterEnabled, restored.limiterEnabled)
     }
+
+    @Test
+    fun handlesHighQShelfFiltersWithoutCollapse() {
+        val raw = """
+            Preamp: -4.0 dB
+            Filter 1: ON LSC Fc 105 Hz Gain 4.0 dB Q 1.41
+            Filter 2: ON HSC Fc 8000 Hz Gain -3.5 dB Q 2.00
+        """.trimIndent()
+        val parsed = AutoEqParser.parse(raw)
+        assertNotNull(parsed)
+        parsed!!
+        parsed.eqBands.forEach { g ->
+            assertTrue("Band gain must be finite, got $g", g.isFinite())
+        }
+        assertTrue("32 Hz should be boosted by high-Q low shelf", parsed.eqBands[0] > 3.0f)
+        assertTrue("16 kHz should be attenuated by high-Q high shelf", parsed.eqBands[9] < -2.5f)
+    }
+
+    @Test
+    fun parsesBandwidthOctSyntaxAndAutoComputesMissingPreamp() {
+        val raw = "Filter 1: ON PK Fc 1000 Hz Gain 5.0 dB BW Oct 1.0"
+        val parsed = AutoEqParser.parse(raw)
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(AutoEqFormat.PARAMETRIC_EQ, parsed.format)
+        assertEquals(1, parsed.filterCount)
+        assertTrue("1 kHz band should be boosted near +5 dB, got ${parsed.eqBands[5]}", parsed.eqBands[5] > 4.0f)
+        assertTrue("Missing Preamp must auto-compute negative headroom, got ${parsed.preampDb}", parsed.preampDb < -4.0f)
+    }
 }

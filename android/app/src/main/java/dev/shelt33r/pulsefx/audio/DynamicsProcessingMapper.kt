@@ -60,7 +60,7 @@ object DynamicsProcessingMapper {
 
     fun map(settings: DSPSettings, enforceSafetyLimiter: Boolean = false): DynamicsProcessingSpec {
         val shouldBypass = settings.globalBypass || (settings.isZeroCpuBypass && !enforceSafetyLimiter)
-        val inputGain = safeClamp(settings.preampDb, -12f, 12f)
+        val inputGain = safeClamp(settings.effectivePreampDb, -12f, 12f)
 
         val preEqEnabled = !settings.eqBypass && !settings.isEqFlat
         val eqBands = List(BAND_COUNT) { i ->

@@ -2,7 +2,6 @@ package dev.shelt33r.pulsefx.media
 
 import android.content.ComponentName
 import android.content.Context
-import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -19,14 +18,12 @@ data class SystemNowPlaying(
     val artist: String? = null,
     val packageName: String? = null,
     val isPlaying: Boolean = false,
-    val artwork: Bitmap? = null,
-    val artworkKey: String? = null,
     val hasNotificationAccess: Boolean = false
 )
 
 /**
- * Reads active system media playback metadata and artwork via MediaSessionManager
- * to drive PulseFX's static blurred backdrop and reliably detect active PulseDSP playback
+ * Reads active system media playback metadata via MediaSessionManager
+ * to display now-playing info and reliably detect active PulseDSP playback
  * across all concurrent MediaControllers.
  */
 class SystemMediaObserver(context: Context) {
@@ -46,6 +43,9 @@ class SystemMediaObserver(context: Context) {
     private val _isPulseDspPlaying = MutableStateFlow(false)
     val isPulseDspPlaying: StateFlow<Boolean> = _isPulseDspPlaying.asStateFlow()
 
+    private val _playingPackages = MutableStateFlow<Set<String>>(emptySet())
+    val playingPackages: StateFlow<Set<String>> = _playingPackages.asStateFlow()
+
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         bindControllers(controllers ?: emptyList())
     }
@@ -63,6 +63,7 @@ class SystemMediaObserver(context: Context) {
         if (!hasAccess) {
             detachAllControllers()
             _isPulseDspPlaying.value = false
+            _playingPackages.value = emptySet()
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
             return
         }
@@ -84,6 +85,7 @@ class SystemMediaObserver(context: Context) {
         if (!hasAccess) {
             detachAllControllers()
             _isPulseDspPlaying.value = false
+            _playingPackages.value = emptySet()
             _nowPlaying.value = SystemNowPlaying(hasNotificationAccess = false)
             return
         }
@@ -105,6 +107,7 @@ class SystemMediaObserver(context: Context) {
         }
         detachAllControllers()
         _isPulseDspPlaying.value = false
+        _playingPackages.value = emptySet()
     }
 
     private fun bindControllers(controllers: List<MediaController>) {
@@ -128,6 +131,13 @@ class SystemMediaObserver(context: Context) {
                         }
 
                         override fun onMetadataChanged(metadata: MediaMetadata?) {
+                            publishSnapshot()
+                        }
+
+                        override fun onSessionDestroyed() {
+                            synchronized(lock) {
+                                tracked.remove(token)
+                            }
                             publishSnapshot()
                         }
                     }
@@ -156,12 +166,13 @@ class SystemMediaObserver(context: Context) {
 
     private fun publishSnapshot() {
         val controllers = synchronized(lock) { tracked.values.map { it.first } }
-        val pulseDspPlaying = controllers.any { ctrl ->
+        val playingPkgs = controllers.mapNotNull { ctrl ->
             runCatching {
-                ctrl.packageName == AudioSessionTracker.PULSEDSP_PACKAGE && isPlayingState(ctrl.playbackState?.state)
-            }.getOrDefault(false)
-        }
-        _isPulseDspPlaying.value = pulseDspPlaying
+                if (isPlayingState(ctrl.playbackState?.state)) ctrl.packageName else null
+            }.getOrNull()
+        }.filter { it.isNotBlank() }.toSet()
+        _playingPackages.value = playingPkgs
+        _isPulseDspPlaying.value = AudioSessionTracker.PULSEDSP_PACKAGE in playingPkgs
 
         val best = controllers.firstOrNull { ctrl ->
             runCatching { isPlayingState(ctrl.playbackState?.state) }.getOrDefault(false)
@@ -185,23 +196,11 @@ class SystemMediaObserver(context: Context) {
         val artist = runCatching { meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) }.getOrNull()
         val pkg = runCatching { controller.packageName }.getOrNull()
 
-        val bitmap = if (playing) {
-            runCatching {
-                meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                    ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            }.getOrNull()
-        } else {
-            null
-        }
-        val key = if (bitmap != null) "${pkg}_${title}_${artist}" else null
-
         _nowPlaying.value = SystemNowPlaying(
             title = title,
             artist = artist,
             packageName = pkg,
             isPlaying = playing,
-            artwork = bitmap,
-            artworkKey = key,
             hasNotificationAccess = hasAccess
         )
     }

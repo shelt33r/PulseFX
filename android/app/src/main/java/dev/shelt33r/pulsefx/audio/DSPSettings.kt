@@ -10,8 +10,20 @@ enum class ProcessingMode(val rawValue: Int) {
     FULL_COREDSP(1);
 
     companion object {
-        fun fromRaw(raw: Int): ProcessingMode =
-            entries.firstOrNull { it.rawValue == raw } ?: STANDARD_DYNAMICS
+        fun fromRaw(raw: Int): ProcessingMode = when (raw) {
+            1, 2 -> FULL_COREDSP // Migrate legacy NATIVE_MODULE (2) -> FULL_COREDSP (1)
+            else -> STANDARD_DYNAMICS
+        }
+    }
+}
+
+enum class DynamicsVariant(val rawValue: Int) {
+    TIME_RESOLUTION(0),
+    FREQUENCY_RESOLUTION(1);
+
+    companion object {
+        fun fromRaw(raw: Int): DynamicsVariant =
+            entries.firstOrNull { it.rawValue == raw } ?: FREQUENCY_RESOLUTION
     }
 }
 
@@ -53,23 +65,37 @@ data class DSPSettings(
     val compressorMakeupDb: Float = 4.0f,
     val compressorSidechainHpfHz: Float = 160.0f,
     val compressorMix: Float = 0.50f,
-    val compressorOutputDb: Float = 0.0f,
+    val compressorOutputDb: Float = -2.5f,
     val postEqOutputDb: Float = 0.0f,
     val eqBypass: Boolean = false,
+    val eqAutoPreamp: Boolean = false,
     val eqBands: List<Float> = List(10) { 0.0f },
     val limiterEnabled: Boolean = false,
     val stereoWidth: Float = 1.00f,
+    val bassMonoHz: Float = 0.0f,
+    val balanceDb: Float = 0.0f,
+    val crossfeedLevel: Float = 0.0f,
+    val autoGainMatch: Boolean = false,
     val globalBypass: Boolean = false
 ) {
     val isEqFlat: Boolean
         get() = eqBands.all { abs(it) < 0.05f }
 
+    val eqAutoPreampDb: Float
+        get() = if (eqAutoPreamp && !eqBypass) -(eqBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f) else 0f
+
+    val effectivePreampDb: Float
+        get() = (preampDb + eqAutoPreampDb).coerceIn(-12f, 12f)
+
     val isZeroCpuBypass: Boolean
         get() = compressorBypass &&
             (eqBypass || isEqFlat) &&
             abs(stereoWidth - 1.0f) < 0.005f &&
+            bassMonoHz < 20.0f &&
+            abs(balanceDb) < 0.05f &&
+            crossfeedLevel < 0.005f &&
             !limiterEnabled &&
-            abs(preampDb) < 0.01f &&
+            abs(effectivePreampDb) < 0.01f &&
             abs(postEqOutputDb) < 0.01f
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -86,9 +112,14 @@ data class DSPSettings(
         put("compressorOutputDb", compressorOutputDb.toDouble())
         put("postEqOutputDb", postEqOutputDb.toDouble())
         put("eqBypass", eqBypass)
+        put("eqAutoPreamp", eqAutoPreamp)
         put("eqBands", JSONArray().apply { eqBands.forEach { put(it.toDouble()) } })
         put("limiterEnabled", limiterEnabled)
         put("stereoWidth", stereoWidth.toDouble())
+        put("bassMonoHz", bassMonoHz.toDouble())
+        put("balanceDb", balanceDb.toDouble())
+        put("crossfeedLevel", crossfeedLevel.toDouble())
+        put("autoGainMatch", autoGainMatch)
         put("globalBypass", globalBypass)
     }
 
@@ -135,12 +166,19 @@ data class DSPSettings(
                 compressorMakeupDb = obj.optDouble("compressorMakeupDb", 4.0).toFloat().coerceIn(-12f, 24f),
                 compressorSidechainHpfHz = obj.optDouble("compressorSidechainHpfHz", 160.0).toFloat().coerceIn(20f, 500f),
                 compressorMix = obj.optDouble("compressorMix", defaults.mix.toDouble()).toFloat().coerceIn(0f, 1f),
-                compressorOutputDb = obj.optDouble("compressorOutputDb", 0.0).toFloat().coerceIn(-18f, 12f),
+                compressorOutputDb = obj.optDouble("compressorOutputDb", -2.5).toFloat().coerceIn(-18f, 12f),
                 postEqOutputDb = obj.optDouble("postEqOutputDb", 0.0).toFloat().coerceIn(-18f, 12f),
                 eqBypass = obj.optBoolean("eqBypass", false),
+                eqAutoPreamp = obj.optBoolean("eqAutoPreamp", false),
                 eqBands = bands,
                 limiterEnabled = obj.optBoolean("limiterEnabled", false),
                 stereoWidth = obj.optDouble("stereoWidth", 1.0).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 2f) else 1.0f },
+                bassMonoHz = obj.optDouble("bassMonoHz", 0.0).toFloat().let {
+                    if (!it.isFinite() || it < 20f) 0f else it.coerceIn(60f, 200f)
+                },
+                balanceDb = obj.optDouble("balanceDb", 0.0).toFloat().let { if (it.isFinite()) it.coerceIn(-6f, 6f) else 0f },
+                crossfeedLevel = obj.optDouble("crossfeedLevel", 0.0).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f },
+                autoGainMatch = obj.optBoolean("autoGainMatch", false),
                 globalBypass = obj.optBoolean("globalBypass", false)
             )
         }

@@ -7,10 +7,6 @@ plugins {
 android {
     namespace = "dev.shelt33r.pulsefx"
     compileSdk = 35
-    ndkVersion = providers.gradleProperty("ndkVersion")
-        .orElse(providers.environmentVariable("ANDROID_NDK_VERSION"))
-        .orElse("27.1.12297006")
-        .get()
 
     defaultConfig {
         applicationId = "dev.shelt33r.pulsefx"
@@ -29,16 +25,6 @@ android {
             else -> "1.0.0-local"
         }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
-
-        externalNativeBuild {
-            cmake {
-                cppFlags("-std=c++17", "-fexceptions")
-                arguments("-DANDROID_STL=c++_shared")
-            }
-        }
         resourceConfigurations += listOf("en", "ru")
     }
 
@@ -72,17 +58,9 @@ android {
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
-        aidl = true
     }
 
     compileOptions {
@@ -106,12 +84,6 @@ android {
 }
 
 dependencies {
-    // Privileged IPC for Full CoreDSP Mode
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
-    implementation("com.github.topjohnwu.libsu:core:6.0.0")
-    implementation("com.github.topjohnwu.libsu:service:6.0.0")
-
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")

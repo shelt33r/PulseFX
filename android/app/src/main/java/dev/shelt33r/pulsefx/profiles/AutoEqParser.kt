@@ -33,7 +33,7 @@ object AutoEqParser {
 
     private val preampRegex = Regex("""(?i)^\s*Preamp:\s*([+-]?\d+(?:[.,]\d+)?)\s*dB""")
     private val filterRegex = Regex(
-        """(?i)^\s*Filter\s+\d+:\s*ON\s+(PK|LSC|HSC|LS|HS)\s+Fc\s+(\d+(?:[.,]\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:[.,]\d+)?)\s*dB(?:\s+Q\s+(\d+(?:[.,]\d+)?))?"""
+        """(?i)^\s*Filter\s+\d+:\s*ON\s+(PK|LSC|HSC|LS|HS)\s+Fc\s+(\d+(?:[.,]\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:[.,]\d+)?)\s*dB(?:\s+(?:Q\s+(\d+(?:[.,]\d+)?)|BW\s+Oct\s+(\d+(?:[.,]\d+)?)))?"""
     )
 
     private data class ParametricFilter(
@@ -110,6 +110,7 @@ object AutoEqParser {
 
     private fun parseParametricEq(lines: List<String>): AutoEqParseResult? {
         var preampDb = 0f
+        var hasExplicitPreamp = false
         val filters = mutableListOf<ParametricFilter>()
 
         for (line in lines) {
@@ -118,13 +119,28 @@ object AutoEqParser {
                 val p = parseDoubleLocaleSafe(match.groupValues[1])?.toFloat()
                 if (p != null && p.isFinite()) {
                     preampDb = p.coerceIn(-12f, 12f)
+                    hasExplicitPreamp = true
                 }
             }
             filterRegex.find(line)?.let { match ->
                 val type = match.groupValues[1].uppercase()
                 val fc = parseDoubleLocaleSafe(match.groupValues[2]) ?: return@let
                 val gain = parseDoubleLocaleSafe(match.groupValues[3]) ?: return@let
-                val q = match.groupValues.getOrNull(4)?.let { parseDoubleLocaleSafe(it) } ?: 0.7071
+                val qToken = match.groupValues.getOrNull(4).orEmpty()
+                val bwToken = match.groupValues.getOrNull(5).orEmpty()
+                val q = when {
+                    qToken.isNotBlank() -> parseDoubleLocaleSafe(qToken) ?: 0.7071
+                    bwToken.isNotBlank() -> {
+                        val bw = parseDoubleLocaleSafe(bwToken) ?: 0.0
+                        if (bw > 0.0 && bw.isFinite()) {
+                            val twoPow = 2.0.pow(bw)
+                            sqrt(twoPow) / (twoPow - 1.0)
+                        } else {
+                            0.7071
+                        }
+                    }
+                    else -> 0.7071
+                }
                 if (fc > 0.0 && fc.isFinite() && gain.isFinite() && q.isFinite() && q > 0.05) {
                     filters.add(ParametricFilter(type, fc, gain, q))
                 }
@@ -140,6 +156,13 @@ object AutoEqParser {
                 totalDb += evaluateBiquadMagnitudeDb(f, centerHz.toDouble(), fs)
             }
             if (totalDb.isFinite()) totalDb.toFloat().coerceIn(-12f, 12f) else 0f
+        }
+
+        if (!hasExplicitPreamp) {
+            val maxBoost = bands.maxOrNull() ?: 0f
+            if (maxBoost > 0f) {
+                preampDb = (-maxBoost).coerceIn(-12f, 0f)
+            }
         }
 
         return AutoEqParseResult(
@@ -187,7 +210,7 @@ object AutoEqParser {
 
         when (filter.type) {
             "LSC", "LS" -> {
-                val alpha = sinW0 * 0.5 * sqrt((a + 1.0 / a) * (1.0 / filter.q.coerceIn(0.1, 4.0) - 1.0) + 2.0).coerceAtLeast(0.0)
+                val alpha = sinW0 / (2.0 * filter.q.coerceIn(0.1, 10.0))
                 val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
                 b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)
                 b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)
@@ -197,7 +220,7 @@ object AutoEqParser {
                 a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha
             }
             "HSC", "HS" -> {
-                val alpha = sinW0 * 0.5 * sqrt((a + 1.0 / a) * (1.0 / filter.q.coerceIn(0.1, 4.0) - 1.0) + 2.0).coerceAtLeast(0.0)
+                val alpha = sinW0 / (2.0 * filter.q.coerceIn(0.1, 10.0))
                 val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
                 b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)
                 b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)

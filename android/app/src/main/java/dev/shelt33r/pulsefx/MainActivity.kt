@@ -1,15 +1,14 @@
 package dev.shelt33r.pulsefx
 
 import android.Manifest
-import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -35,17 +34,7 @@ class MainActivity : ComponentActivity() {
     ) {
         val app = application as PulseFXApplication
         app.deviceDetector.refresh()
-    }
-
-    private val projectionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val data = result.data
-        if (result.resultCode == Activity.RESULT_OK && data != null) {
-            PulseFxService.startWithProjection(this, result.resultCode, data)
-        } else {
-            (application as PulseFXApplication).fxController.showBanner("Audio capture permission denied")
-        }
+        requestIgnoreBatteryOptimizationsIfNeeded()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,12 +55,6 @@ class MainActivity : ComponentActivity() {
         PulseFxService.start(this)
 
         val app = application as PulseFXApplication
-        app.fxController.onRequestMediaProjection = {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                projectionLauncher.launch(mpm.createScreenCaptureIntent())
-            }
-        }
         app.fxController.ensureStarted()
 
         if (savedInstanceState == null) {
@@ -89,7 +72,7 @@ class MainActivity : ComponentActivity() {
                     when (event) {
                         Lifecycle.Event.ON_START -> {
                             app.mediaObserver.start()
-                            app.privilegeManager.refreshState()
+                            app.fxController.refreshModuleStatus()
                             app.deviceDetector.refresh()
                         }
                         Lifecycle.Event.ON_STOP -> Unit
@@ -112,11 +95,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-    }
-
-    override fun onDestroy() {
-        (application as PulseFXApplication).fxController.onRequestMediaProjection = null
-        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -142,7 +120,35 @@ class MainActivity : ComponentActivity() {
         }
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
+        } else {
+            requestIgnoreBatteryOptimizationsIfNeeded()
         }
+    }
+
+    private fun requestIgnoreBatteryOptimizationsIfNeeded() {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+
+        val prefs = getSharedPreferences(BATTERY_PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_BATTERY_PROMPTED, false)) return
+        prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply()
+
+        val directIntent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        runCatching {
+            startActivity(directIntent)
+        }.onFailure {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+    }
+
+    private companion object {
+        const val BATTERY_PREFS = "pulsefx_ui_prefs"
+        const val KEY_BATTERY_PROMPTED = "battery_opt_prompted"
     }
 
     private fun handleIncomingIntent(intent: Intent?) {

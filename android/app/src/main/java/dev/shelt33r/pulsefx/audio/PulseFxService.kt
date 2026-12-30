@@ -8,9 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.shelt33r.pulsefx.MainActivity
@@ -69,36 +69,6 @@ class PulseFxService : Service() {
             ACTION_TOGGLE_BYPASS -> {
                 app.fxController.toggleGlobalBypass()
             }
-            ACTION_START_PROJECTION -> {
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-                @Suppress("DEPRECATION")
-                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && data != null) {
-                    val startedFg = runCatching {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            buildNotification(modeLabel = "CoreDSP", statusLabel = "Starting capture..."),
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                        )
-                    }.isSuccess
-                    if (!startedFg) {
-                        app.fxController.showBanner("MediaProjection foreground service denied")
-                        return START_NOT_STICKY
-                    }
-                    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    val projection = try {
-                        mpm.getMediaProjection(resultCode, data)
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    if (projection != null) {
-                        app.fxController.onMediaProjectionReady(projection)
-                    } else {
-                        app.fxController.showBanner("MediaProjection failed")
-                    }
-                }
-            }
             ACTION_STOP -> {
                 app.fxController.stopEngine()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -130,7 +100,8 @@ class PulseFxService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
         true
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        Log.w("PulseFX", "startForeground failed: ${e.message}")
         false
     }
 
@@ -196,31 +167,15 @@ class PulseFxService : Service() {
         private const val CHANNEL_ID = "pulsefx_engine_channel"
         private const val NOTIFICATION_ID = 4201
         const val ACTION_START = "dev.shelt33r.pulsefx.ACTION_START"
-        const val ACTION_START_PROJECTION = "dev.shelt33r.pulsefx.ACTION_START_PROJECTION"
         const val ACTION_TOGGLE_BYPASS = "dev.shelt33r.pulsefx.ACTION_TOGGLE_BYPASS"
         const val ACTION_STOP = "dev.shelt33r.pulsefx.ACTION_STOP"
-        const val EXTRA_RESULT_CODE = "result_code"
-        const val EXTRA_RESULT_DATA = "result_data"
 
         fun start(context: Context) {
             val intent = Intent(context, PulseFxService::class.java).apply {
                 action = ACTION_START
             }
-            try {
+            runCatching {
                 ContextCompat.startForegroundService(context, intent)
-            } catch (_: Throwable) {
-            }
-        }
-
-        fun startWithProjection(context: Context, resultCode: Int, data: Intent) {
-            val intent = Intent(context, PulseFxService::class.java).apply {
-                action = ACTION_START_PROJECTION
-                putExtra(EXTRA_RESULT_CODE, resultCode)
-                putExtra(EXTRA_RESULT_DATA, data)
-            }
-            try {
-                ContextCompat.startForegroundService(context, intent)
-            } catch (_: Throwable) {
             }
         }
     }

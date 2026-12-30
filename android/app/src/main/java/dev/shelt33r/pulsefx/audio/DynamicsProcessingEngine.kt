@@ -1,6 +1,7 @@
 package dev.shelt33r.pulsefx.audio
 
 import android.media.audiofx.DynamicsProcessing
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,6 +11,8 @@ data class StandardModeDiagnostics(
     val globalAttached: Boolean = false,
     val attachedSessions: List<Int> = emptyList(),
     val enabled: Boolean = false,
+    val hasControl: Boolean = false,
+    val isIdleStandby: Boolean = false,
     val lastError: String? = null
 )
 
@@ -24,64 +27,140 @@ class DynamicsProcessingEngine {
     private val effects = ConcurrentHashMap<Int, DynamicsProcessing>()
     private var lastSettings: DSPSettings = DSPSettings()
     private var isActive = false
+    private var isIdleStandby = false
+    private var lastOpenAppSessions: Set<Int> = emptySet()
+    private var variant: DynamicsVariant = DynamicsVariant.FREQUENCY_RESOLUTION
 
     private val _diagnostics = MutableStateFlow(StandardModeDiagnostics())
     val diagnostics: StateFlow<StandardModeDiagnostics> = _diagnostics.asStateFlow()
 
-    fun start(initialSettings: DSPSettings, activeSessionIds: Set<Int> = emptySet()) {
+    fun setVariant(newVariant: DynamicsVariant) {
+        if (variant == newVariant) return
+        variant = newVariant
+        if (isActive && effects.isNotEmpty()) {
+            releaseAllEffects()
+            syncSessions(lastOpenAppSessions)
+        }
+    }
+
+    fun start(
+        initialSettings: DSPSettings,
+        activeSessionIds: Set<Int> = emptySet(),
+        startIdle: Boolean = false
+    ) {
         lastSettings = initialSettings
         isActive = true
+        isIdleStandby = startIdle
+        lastOpenAppSessions = activeSessionIds
         syncSessions(activeSessionIds)
+    }
+
+    fun setIdleStandby(idle: Boolean) {
+        if (isIdleStandby == idle) return
+        isIdleStandby = idle
+        if (idle) {
+            releaseAllEffects()
+            publishDiagnostics(null)
+        } else if (isActive) {
+            syncSessions(lastOpenAppSessions)
+        }
     }
 
     fun stop() {
         isActive = false
-        val allKeys = effects.keys.toList()
-        allKeys.forEach { detachSession(it) }
+        isIdleStandby = false
+        releaseAllEffects()
         _diagnostics.value = StandardModeDiagnostics()
     }
 
     fun syncSessions(openAppSessions: Set<Int>) {
+        lastOpenAppSessions = openAppSessions
         if (!isActive) return
+        if (isIdleStandby || DynamicsProcessingMapper.map(lastSettings).shouldBypass) {
+            releaseAllEffects()
+            publishDiagnostics(null)
+            return
+        }
         val targets = DynamicsProcessingMapper.selectTargetSessions(openAppSessions)
         val toDetach = effects.keys.filter { it !in targets }
         toDetach.forEach { detachSession(it) }
-        targets.forEach { attachSession(it) }
-        publishDiagnostics(null)
+        var lastError: String? = null
+        targets.forEach { sessionId ->
+            attachSession(sessionId)?.let { err -> lastError = err }
+        }
+        publishDiagnostics(lastError)
     }
 
-    fun attachSession(sessionId: Int) {
-        if (!isActive || sessionId < 0) return
+    private fun releaseAllEffects() {
+        val allKeys = effects.keys.toList()
+        allKeys.forEach { detachSession(it) }
+    }
+
+    fun attachSession(sessionId: Int): String? {
+        if (!isActive || isIdleStandby || sessionId < 0) return null
         if (effects.containsKey(sessionId)) {
             effects[sessionId]?.let { applyToInstance(it, lastSettings) }
-            return
+            return null
         }
         var dp: DynamicsProcessing? = null
         try {
-            val config = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                CHANNEL_COUNT,
-                true,   // preEqInUse (10-band BiquadEQ)
-                DynamicsProcessingMapper.BAND_COUNT,
-                true,   // mbcInUse (broadband compressor)
-                1,
-                false,  // postEqInUse
-                0,
-                true    // limiterInUse (-0.5 dB Anti-Clip Limiter)
-            )
-                .setPreferredFrameDuration(FRAME_DURATION_MS)
-                .build()
+            val preferredVariant = if (variant == DynamicsVariant.FREQUENCY_RESOLUTION) {
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION
+            } else {
+                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION
+            }
+            val candidates = if (preferredVariant == DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION) {
+                listOf(
+                    preferredVariant to true,
+                    preferredVariant to false,
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION to true,
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION to false
+                )
+            } else {
+                listOf(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION to true,
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION to false
+                )
+            }
 
-            dp = DynamicsProcessing(PRIORITY, sessionId, config)
+            var created: DynamicsProcessing? = null
+            var lastCreateError: Throwable? = null
+            for ((candVariant, useFrameDuration) in candidates) {
+                try {
+                    val builder = DynamicsProcessing.Config.Builder(
+                        candVariant,
+                        CHANNEL_COUNT,
+                        true,   // preEqInUse (10-band BiquadEQ)
+                        DynamicsProcessingMapper.BAND_COUNT,
+                        true,   // mbcInUse (broadband compressor)
+                        1,
+                        false,  // postEqInUse
+                        0,
+                        true    // limiterInUse (-0.5 dB Anti-Clip Limiter)
+                    )
+                    if (useFrameDuration) {
+                        builder.setPreferredFrameDuration(FRAME_DURATION_MS)
+                    }
+                    created = DynamicsProcessing(PRIORITY, sessionId, builder.build())
+                    break
+                } catch (t: Throwable) {
+                    lastCreateError = t
+                }
+            }
+            dp = created ?: throw (lastCreateError ?: IllegalStateException("DynamicsProcessing init failed"))
             applyToInstance(dp, lastSettings)
             effects[sessionId] = dp
             publishDiagnostics(null)
+            return null
         } catch (t: Throwable) {
             try {
                 dp?.release()
             } catch (_: Throwable) {
             }
-            publishDiagnostics("Session $sessionId: ${t.message ?: t.javaClass.simpleName}")
+            val err = "Session $sessionId: ${t.message ?: t.javaClass.simpleName}"
+            Log.e("PulseFX", "DynamicsProcessing attach failed: $err", t)
+            publishDiagnostics(err)
+            return err
         }
     }
 
@@ -98,8 +177,14 @@ class DynamicsProcessingEngine {
     fun applySettings(settings: DSPSettings) {
         lastSettings = settings
         if (!isActive) return
+        if (isIdleStandby || DynamicsProcessingMapper.map(settings).shouldBypass) {
+            releaseAllEffects()
+            publishDiagnostics(null)
+            return
+        }
         if (effects.isEmpty()) {
-            attachSession(0)
+            syncSessions(lastOpenAppSessions)
+            return
         }
         var lastErr: String? = null
         effects.forEach { (sessionId, dp) ->
@@ -166,24 +251,30 @@ class DynamicsProcessingEngine {
 
     private fun publishDiagnostics(error: String?) {
         val ids = effects.keys.sorted()
-        val anyEnabled = effects.values.any {
-            try {
-                it.enabled
-            } catch (_: Throwable) {
-                false
+        var anyEnabled = false
+        var anyControl = false
+        for (dp in effects.values) {
+            if (!anyEnabled) {
+                anyEnabled = runCatching { dp.enabled }.getOrDefault(false)
             }
+            if (!anyControl) {
+                anyControl = runCatching { dp.hasControl() }.getOrDefault(false)
+            }
+            if (anyEnabled && anyControl) break
         }
         _diagnostics.value = StandardModeDiagnostics(
             globalAttached = effects.containsKey(0),
             attachedSessions = ids,
             enabled = anyEnabled,
+            hasControl = anyControl,
+            isIdleStandby = isIdleStandby,
             lastError = error
         )
     }
 
     companion object {
         private const val CHANNEL_COUNT = 2
-        private const val PRIORITY = 100
+        private const val PRIORITY = 10000
         private const val FRAME_DURATION_MS = 10.0f
     }
 }
